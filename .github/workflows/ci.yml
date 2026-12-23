@@ -29,7 +29,7 @@ jobs:
             echo "demo/fake code found"; exit 1; fi
       - name: Unit tests (protocol vectors) + debug APK
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug --console=plain
+        run: bash gradlew testDebugUnitTest assembleDebug --console=plain
       - name: Emulator smoke (launch + pair with fake desktop peer)
         uses: reactivecircus/android-emulator-runner@v2
         with:

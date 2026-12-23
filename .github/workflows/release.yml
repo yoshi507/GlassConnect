@@ -102,7 +102,7 @@ jobs:
           GLASS_STORE_PASSWORD: ${{ secrets.GLASS_STORE_PASSWORD }}
           GLASS_KEY_ALIAS: ${{ secrets.GLASS_KEY_ALIAS }}
           GLASS_KEY_PASSWORD: ${{ secrets.GLASS_KEY_PASSWORD }}
-        run: ./gradlew testDebugUnitTest assembleRelease --console=plain
+        run: bash gradlew testDebugUnitTest assembleRelease --console=plain
       - name: Package APK + verify signature
         run: |
           VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
