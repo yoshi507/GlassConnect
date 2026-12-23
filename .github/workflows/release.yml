@@ -22,7 +22,7 @@ jobs:
           [ "$(printf '%s\nGLIBC_2.39\n' "$MAX" | sort -V | tail -1)" = "GLIBC_2.39" ]
       - name: Package deb + tar
         run: |
-          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.1.0
+          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
           mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications
           cp target/release/glassconnect pkg/usr/bin/
           cat > pkg/DEBIAN/control <<CTL
@@ -55,7 +55,7 @@ jobs:
       - run: cargo build --release -p glassconnect
       - shell: pwsh
         run: |
-          $v = "${{ github.ref_name }}".TrimStart('v'); if ($v -eq 'main') { $v = '0.1.0' }
+          $v = "${{ github.ref_name }}".TrimStart('v'); if ($v -eq 'main') { $v = '0.2.0' }
           Compress-Archive -Path target/release/glassconnect.exe -DestinationPath "GlassConnect-v$v-windows-x86_64.zip"
       - uses: actions/upload-artifact@v4
         with: {name: windows, path: "GlassConnect-*.zip"}
@@ -71,7 +71,7 @@ jobs:
           cargo build --release -p glassconnect --target aarch64-apple-darwin
           mkdir -p universal
           lipo -create target/x86_64-apple-darwin/release/glassconnect target/aarch64-apple-darwin/release/glassconnect -output universal/glassconnect
-          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.1.0
+          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
           zip -j "GlassConnect-v${VERSION}-macos-universal.zip" universal/glassconnect
           mkdir -p dmgroot/GlassConnect.app/Contents/MacOS
           cp universal/glassconnect dmgroot/GlassConnect.app/Contents/MacOS/
@@ -83,8 +83,38 @@ jobs:
           hdiutil create -volname GlassConnect -srcfolder dmgroot -ov -format UDZO "GlassConnect-v${VERSION}-macos-universal.dmg"
       - uses: actions/upload-artifact@v4
         with: {name: macos, path: "GlassConnect-*.zip\nGlassConnect-*.dmg"}
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - name: Decode signing keystore (stable key, fails if secrets missing)
+        env:
+          GLASS_KEYSTORE_B64: ${{ secrets.GLASS_KEYSTORE_B64 }}
+        run: |
+          test -n "$GLASS_KEYSTORE_B64" || { echo "GLASS_KEYSTORE_B64 secret missing"; exit 1; }
+          echo "$GLASS_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/glassconnect-release.keystore"
+      - name: Unit tests + signed release APK
+        working-directory: android
+        env:
+          GLASS_KEYSTORE: ${{ runner.temp }}/glassconnect-release.keystore
+          GLASS_STORE_PASSWORD: ${{ secrets.GLASS_STORE_PASSWORD }}
+          GLASS_KEY_ALIAS: ${{ secrets.GLASS_KEY_ALIAS }}
+          GLASS_KEY_PASSWORD: ${{ secrets.GLASS_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease --console=plain
+      - name: Package APK + verify signature
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
+          cp android/app/build/outputs/apk/release/app-release.apk "GlassConnect-v${VERSION}.apk"
+          sha256sum "GlassConnect-v${VERSION}.apk" > "GlassConnect-v${VERSION}.apk.sha256"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "GlassConnect-v${VERSION}.apk"
+      - uses: actions/upload-artifact@v4
+        with: {name: android, path: "GlassConnect-v*.apk\nGlassConnect-v*.apk.sha256"}
+
   publish:
-    needs: [linux, windows, macos]
+    needs: [linux, windows, macos, android]
     runs-on: ubuntu-22.04
     if: startsWith(github.ref, 'refs/tags/')
     steps:

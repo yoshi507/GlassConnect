@@ -337,7 +337,7 @@ msg! {
     Battery => "battery" { level: i32, charging: bool },
     BatteryAlert => "battery_alert" { level: i32 },
     Notification => "notification" { id: String, app: String, title: String, text: String, actions: Vec<String> },
-    NotificationAction => "notification_action" { id: String, action_index: i32 },
+    NotificationAction => "notification_action" { id: String, action_index: i32, text: String },
     NotificationDismiss => "notification_dismiss" { id: String },
     Clipboard => "clipboard" { text: String },
     ShareText => "share_text" { text: String },

@@ -17,3 +17,33 @@ jobs:
       - name: Self test (Linux)
         if: runner.os == 'Linux'
         run: ./target/release/glassconnect --self-test
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - name: No demo/fake data guard
+        run: |
+          if grep -RInE "demo mode|DEMO MODE|fake data|simulated" android/app/src/main/java; then
+            echo "demo/fake code found"; exit 1; fi
+      - name: Unit tests (protocol vectors) + debug APK
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug --console=plain
+      - name: Emulator smoke (launch + pair with fake desktop peer)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            pip install cryptography
+            python3 scripts/fake_peer.py 1717 > fake-peer.log 2>&1 &
+            echo $! > fake-peer.pid
+            python3 scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png
+            for i in $(seq 1 30); do grep -q "FAKE-PEER OK" fake-peer.log && break; sleep 2; done
+            cat fake-peer.log
+            grep -q "FAKE-PEER OK" fake-peer.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: android-screenshot, path: android-screenshot.png, if-no-files-found: ignore}

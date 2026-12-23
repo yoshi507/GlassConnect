@@ -305,7 +305,7 @@ fn battery_status() -> Option<(i32, bool)> {
         None
     }
     #[cfg(not(target_os = "linux"))]
-    { None } // unknown on Windows/macOS in v0.1.0 (shown honestly in UI)
+    { None } // unknown on Windows/macOS (shown honestly in UI)
 }
 
 fn lock_desktop() -> std::result::Result<(), String> {
@@ -449,7 +449,7 @@ fn capture_screen() -> std::result::Result<(u32, u32, Vec<u8>), String> {
     {
         if std::env::var_os("DISPLAY").is_none() {
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                return Err("Wayland screen capture needs the xdg-desktop-portal ScreenCast flow, not implemented in v0.1.0 — log into an X11 session to share this desktop".into());
+                return Err("Wayland screen capture needs the xdg-desktop-portal ScreenCast flow, not implemented yet — log into an X11 session to share this desktop".into());
             }
             return Err("no DISPLAY set — cannot capture screen".into());
         }
@@ -588,6 +588,7 @@ struct App {
     share_text: String,
     share_url: String,
     sms_address: String,
+    notif_reply: String,
     sms_body: String,
     notif_title: String,
     notif_text: String,
@@ -632,7 +633,7 @@ impl App {
             last_clip_poll: Instant::now(), last_battery_send: Instant::now() - Duration::from_secs(3600),
             frames: 0,
             direct_ip: String::new(), share_text: String::new(), share_url: String::new(),
-            sms_address: String::new(), sms_body: String::new(),
+            sms_address: String::new(), sms_body: String::new(), notif_reply: String::new(),
             notif_title: String::new(), notif_text: String::new(),
             screen_text: String::new(), mousepad_text: String::new(),
             new_cmd_name: String::new(), new_cmd_command: String::new(),
@@ -786,7 +787,7 @@ impl App {
                 self.notifications.insert(0, Notif { peer, id, app, title, text, actions });
                 self.notifications.truncate(50);
             }
-            Message::NotificationAction { id, action_index } => {
+            Message::NotificationAction { id, action_index, text: _ } => {
                 self.log(format!("notification action {action_index} on {id} (desktop notifications have no actions to run)"));
             }
             Message::NotificationDismiss { id } => {
@@ -1424,7 +1425,8 @@ impl App {
                     });
                 }
             });
-            ui.label("Desktop-notification forwarding: capturing other apps' notifications over D-Bus is not implemented in v0.1.0 — use Send above, or the test ping. Phone notifications appear here and as native desktop notifications.");
+            ui.label("Desktop-notification forwarding: capturing other apps' notifications over D-Bus is not implemented yet — use Send above, or the test ping. Phone notifications appear here and as native desktop notifications.");
+            ui.horizontal(|ui| { ui.label("Reply text (for Reply actions):"); ui.text_edit_singleline(&mut self.notif_reply); });
             let notifs: Vec<Notif> = self.notifications.iter()
                 .map(|n| Notif { peer: n.peer.clone(), id: n.id.clone(), app: n.app.clone(), title: n.title.clone(), text: n.text.clone(), actions: n.actions.clone() })
                 .collect();
@@ -1436,7 +1438,7 @@ impl App {
                     ui.horizontal(|ui| {
                         for (i, action) in n.actions.iter().enumerate() {
                             if ui.button(action).clicked() {
-                                self.send_to(&n.peer, &Message::NotificationAction { id: n.id.clone(), action_index: i as i32 });
+                                self.send_to(&n.peer, &Message::NotificationAction { id: n.id.clone(), action_index: i as i32, text: self.notif_reply.clone() });
                             }
                         }
                         if ui.button("Dismiss on phone").clicked() {
@@ -1651,14 +1653,14 @@ impl App {
                 }
             }
             #[cfg(target_os = "linux")]
-            ui.label("Tray icon: unavailable on Linux in v0.1.0 (needs GTK3/appindicator libraries); enabled on Windows/macOS builds.");
+            ui.label("Tray icon: unavailable on Linux (needs GTK3/appindicator libraries); enabled on Windows/macOS builds.");
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             ui.label("Tray icon: shown in the system tray/menu bar.");
 
             ui.separator();
             if ui.button("Copy diagnostics").clicked() {
                 let diag = format!(
-                    "GlassConnect 0.1.0\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\nplayerctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
+                    "GlassConnect 0.2.0\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\nplayerctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
                     self.cfg.name, self.cfg.id, self.cfg.port,
                     self.cfg_path.display(),
                     self.trusted.lock().unwrap().devices.keys().collect::<Vec<_>>(),
@@ -1785,7 +1787,7 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("glassconnect 0.1.0");
+        println!("glassconnect 0.2.0");
         return;
     }
     // Tray icon on Windows/macOS (Linux needs GTK3/appindicator — see Settings).
