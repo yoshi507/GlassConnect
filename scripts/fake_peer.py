@@ -105,9 +105,9 @@ def main():
             print("PASS capabilities", m.get("features"), flush=True)
         elif m["type"] == "battery":
             print("PASS battery", m, flush=True)
-            if "pong" in got and "capabilities" in got:
-                print("FAKE-PEER OK", flush=True)
-                return 0
+        if paired and "pong" in got and "capabilities" in got and "battery" in got and "file_accept" in got:
+            print("FAKE-PEER OK", flush=True)
+            return 0
     print("FAKE-PEER TIMEOUT got", list(got), flush=True)
     return 1
 
