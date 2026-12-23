@@ -1,0 +1,15 @@
+{
+  "ciphertext_initiator_counter0_b64": "AAAAAAAAAAAAAAAA5+Jpu6rhKHUiKcxqvtIDEysYcUtIPaCvpd3gE7lpjZmXQJURLn0bNRYAiB8k",
+  "ciphertext_responder_counter0_b64": "AAAAAQAAAAAAAAAAXfAecV+RF9m5VpVXHCc5rb4FeEgfWFf4eC4HPF9gT4G2M6D7vtj0Smrgv4ln",
+  "comment": "GlassConnect protocol v1 vectors. X25519 static secrets -> shared; HKDF-SHA256(shared, salt=nonce_init||nonce_resp, info='glassconnect-v1'); pairing code from session key; ChaCha20-Poly1305 nonce=direction(4B BE)||counter(8B BE), wire=nonce||ciphertext.",
+  "initiator_pubkey_b64": "E75P6uryBMf9M1j8nAByGIHRdCeBKCJ+xnTzf3/pe20=",
+  "initiator_secret_b64": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+  "nonce_init_b64": "AQEBAQEBAQEBAQEBAQEBAQ==",
+  "nonce_resp_b64": "AgICAgICAgICAgICAgICAg==",
+  "pairing_code": "323822",
+  "plaintext_utf8": "{\"type\":\"ping\",\"msg\":\"hello\"}",
+  "responder_pubkey_b64": "V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE=",
+  "responder_secret_b64": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=",
+  "session_key_b64": "/gINaslUElUCD3XgTWj711v2bXa6l4NZfdYiVTjNjJo=",
+  "shared_b64": "L/4yWyomYRvxkRMl1KYrM3SbjzUNDoi6keMWrKrmZVQ="
+}

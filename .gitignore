@@ -1,0 +1,4 @@
+/target
+*.keystore
+signing-secrets.json
+local.properties
