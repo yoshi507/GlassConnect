@@ -161,7 +161,12 @@ for attempt in range(6):
     pos = find(dump(), "Controls", exact=True)
     tap(pos if pos else (int(W * 0.3), H - 170))
     time.sleep(2)
-    if tap_text("Ping", timeout=5, exact=True):
+    print("after Controls ui texts:", [t for t in texts(dump()) if t][:25], flush=True)
+    if find(dump(), "Ping", exact=True):
+        # Text-node tap + coordinate taps on the Ping button (top-left action).
+        tap_text("Ping", timeout=5, exact=True); time.sleep(1)
+        tap((int(W * 0.28), int(H * 0.22))); time.sleep(1)
+        tap((int(W * 0.28), int(H * 0.22))); time.sleep(2)
         pinged = True; break
     time.sleep(3)
 screenshot(SHOT)
