@@ -99,7 +99,26 @@ class NetService : Service() {
         val inbox = Executors.newSingleThreadExecutor { r ->
             Thread(r, "glass-inbox").apply { isDaemon = true }
         }
+        /** Outbound queue for main-thread callers (UI buttons): socket
+         *  writes on the Android main thread throw
+         *  NetworkOnMainThreadException (null message) — that silently
+         *  broke every phone-UI action (Ping etc.) and pair-accept. */
+        private val outbox = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "glass-outbox").apply { isDaemon = true }
+        }
         fun sendMsg(json: JSONObject) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                outbox.execute {
+                    try { sendMsgBlocking(json) } catch (e: Exception) {
+                        AppState.log("send ${json.optString("type")} failed: " +
+                            (e.message ?: e.javaClass.simpleName))
+                    }
+                }
+                return
+            }
+            sendMsgBlocking(json)
+        }
+        private fun sendMsgBlocking(json: JSONObject) {
             synchronized(sendLock) {
                 val wire = send.encrypt(json.toString().toByteArray(Charsets.UTF_8))
                 Crypto.writeFrame(out, wire)
@@ -588,7 +607,7 @@ class NetService : Service() {
         val type = json.optString("type")
         return when (Pairing.gate(conn.state, type)) {
             Pairing.Gate.SEND -> try { conn.sendMsg(json); true } catch (e: Exception) {
-                AppState.log("send $type failed: ${e.message}"); false
+                AppState.log("send $type failed: ${e.message ?: e.javaClass.simpleName}"); false
             }
             Pairing.Gate.QUEUE -> {
                 synchronized(conn.queue) {
