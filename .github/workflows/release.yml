@@ -153,14 +153,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: |
-            APK=$(ls GlassConnect-v*.apk | head -1)
-            adb install "$APK"
-            adb install -r "$APK"
-            adb shell dumpsys package com.yoshi507.glassconnect | grep -E "versionCode|versionName" | head -4
-            adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionCode=4"
-            adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionName=0.2.2"
-            echo "INSTALL-OVER OK"
+          script: bash scripts/ci-install-over.sh
       - uses: actions/upload-artifact@v4
         with: {name: android, path: "GlassConnect-v*.apk\nGlassConnect-v*.apk.sha256"}
 
