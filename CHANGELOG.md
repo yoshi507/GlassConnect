@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.2.2 — 2026-12-25
+- Pairing-loop fix (Pi 5 + phone): asymmetric trust no longer deadlocks.
+  Either side sends `pair_request` once per connection; pre-pair feature
+  traffic is queued/suppressed and surfaces the pairing panel with the
+  6-digit code instead of being rejected message-by-message; accept is
+  idempotent and a trusted peer re-confirms automatically. Duplicate
+  connections (glare) keep exactly one via a deterministic tie-break, and
+  stale duplicates cannot clear the live connection.
+- Crypto/transport: receivers tolerate reordered/gapped frame counters
+  within a window (replays/wrong-direction/auth failures still rejected);
+  Android encrypt+write is atomic per connection, with a proper pairing
+  state machine (local trust alone is never shown as "paired").
+- Desktop + Android UI redesign: prominent pairing panel/dialog with the
+  code, honest paired/waiting states, status-bar-safe phone header.
+- CI: emulator smoke now pairs against the REAL desktop binary (Xvfb +
+  test-only `GLASSCONNECT_AUTO_ACCEPT=1`, off by default) and asserts
+  ping/clipboard/file both ways; release APK install-over verified in an
+  emulator, signing-cert fingerprint pinned.
+- Android versionCode 4 / 0.2.2, same stable signing key — installs over
+  v0.2.1. Linux amd64 + arm64 (Pi) deb/tarball, Windows zip, macOS
+  universal as before.
+
 ## v0.2.1 — 2026-12-25
 - Linux arm64 desktop builds (Raspberry Pi 3/4/5, 64-bit Raspberry Pi OS):
   `glassconnect_0.2.1-1_arm64.deb` and

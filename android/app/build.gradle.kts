@@ -10,8 +10,10 @@ android {
         applicationId = "com.yoshi507.glassconnect"
         minSdk = 28
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        // Tree was 2/0.2.0; installed 0.2.1 is presumed code 3, so 4
+        // installs over both with the stable signing key.
+        versionCode = 4
+        versionName = "0.2.2"
     }
     signingConfigs {
         create("release") {

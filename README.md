@@ -13,7 +13,7 @@ Screen both ways:
 - Desktop views/controls the phone: desktop requests, you approve in GlassConnect and in Android's system screen-capture dialog; a notification shows while sharing and you can stop any time. Tap/swipe/back/home/recents/type from desktop needs the optional remote-control accessibility service.
 - Phone views/controls the desktop: tap/drag/type on the desktop picture in the Screen tab.
 
-Install: download `GlassConnect-v0.2.1.apk` from Releases, install it (allow install from your browser/files if Samsung prompts), open it, then connect to your computer from the Devices tab (same Wi-Fi) and accept pairing only if the 6-digit code matches on both. Grant optional permissions in the Setup tab, one feature at a time.
+Install: download `GlassConnect-v0.2.2.apk` from Releases, install it (allow install from your browser/files if Samsung prompts), open it, then connect to your computer from the Devices tab (same Wi-Fi) and accept pairing only if the 6-digit code matches on both. Grant optional permissions in the Setup tab, one feature at a time.
 
 ## Desktop (Linux / Windows / macOS)
 Rust + egui native app. Discovery (UDP multicast/broadcast + direct IP), pairing, ping, battery, clipboard sync, file send/receive, phone notifications with actions/reply, SMS view/send, media control, mousepad/keyboard remote input, presentation remote, find phone, run-command allowlist (only commands you configure), lock, phone file browsing, shared folder, autostart, per-feature toggles, diagnostics.
@@ -30,14 +30,14 @@ Screen both ways:
 - Phone media title/artist need notification access granted; volume/play state work without.
 - Windows/macOS builds unsigned. Android APK is signed with the project's stable key.
 
-Linux desktop downloads: x86_64 (`glassconnect_0.2.1-1_amd64.deb` /
-`GlassConnect-v0.2.1-linux-x86_64.tar.gz`) and arm64 for Raspberry Pi 3/4/5
-on 64-bit Raspberry Pi OS (`glassconnect_0.2.1-1_arm64.deb` /
-`GlassConnect-v0.2.1-linux-aarch64.tar.gz`, glibc ≤ 2.35):
+Linux desktop downloads: x86_64 (`glassconnect_0.2.2-1_amd64.deb` /
+`GlassConnect-v0.2.2-linux-x86_64.tar.gz`) and arm64 for Raspberry Pi 3/4/5
+on 64-bit Raspberry Pi OS (`glassconnect_0.2.2-1_arm64.deb` /
+`GlassConnect-v0.2.2-linux-aarch64.tar.gz`, glibc ≤ 2.35):
 
 ```bash
-curl -LO https://github.com/yoshi507/GlassConnect/releases/download/v0.2.1/glassconnect_0.2.1-1_arm64.deb
-sudo apt install ./glassconnect_0.2.1-1_arm64.deb
+curl -LO https://github.com/yoshi507/GlassConnect/releases/download/v0.2.2/glassconnect_0.2.2-1_arm64.deb
+sudo apt install ./glassconnect_0.2.2-1_arm64.deb
 glassconnect
 ```
 
@@ -56,6 +56,10 @@ Android:
 cd android && ./gradlew testDebugUnitTest assembleRelease
 ```
 Release signing uses `GLASS_KEYSTORE`, `GLASS_STORE_PASSWORD`, `GLASS_KEY_ALIAS`, `GLASS_KEY_PASSWORD` environment variables (CI secrets); without them the release APK is unsigned.
+
+CI note: the emulator smoke test pairs the phone against the real desktop
+binary using the test-only `GLASSCONNECT_AUTO_ACCEPT=1` hook (off by
+default; it skips the code confirmation, so never set it in normal use).
 
 Protocol: see PROTOCOL.md. Test vectors: docs/test-vectors.json (Android unit test must match).
 

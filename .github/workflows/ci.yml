@@ -11,7 +11,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Linux deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev libasound2-dev
       - run: cargo test --workspace
       - run: cargo build --release -p glassconnect
       - name: Self test (Linux)
@@ -30,12 +30,19 @@ jobs:
       - name: Unit tests (protocol vectors) + debug APK
         working-directory: android
         run: bash gradlew testDebugUnitTest assembleDebug --console=plain
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build REAL desktop binary for emulator pairing
+        run: |
+          sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev libasound2-dev xvfb scrot
+          cargo build --release -p glassconnect
+          ./target/release/glassconnect --self-test
+          ./target/release/glassconnect --version
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Emulator smoke (launch + pair with fake desktop peer)
+      - name: Emulator smoke (pair with REAL desktop binary, ping/clipboard/file)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -44,13 +51,27 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            pip install cryptography
-            python3 scripts/fake_peer.py 1717 > fake-peer.log 2>&1 &
-            echo $! > fake-peer.pid
+            Xvfb :99 -screen 0 1280x900x24 > xvfb.log 2>&1 &
+            sleep 2
+            mkdir -p "$RUNNER_TEMP/gc-home"
+            HOME="$RUNNER_TEMP/gc-home" DISPLAY=:99 GLASSCONNECT_AUTO_ACCEPT=1 ./target/release/glassconnect > desktop.log 2>&1 &
+            echo $! > desktop.pid
+            for i in $(seq 1 30); do python3 -c "import socket;socket.create_connection(('127.0.0.1',1717),2).close()" 2>/dev/null && break; sleep 1; done
             python3 scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png
-            for i in $(seq 1 30); do grep -q "FAKE-PEER OK" fake-peer.log && break; sleep 2; done
-            cat fake-peer.log
-            grep -q "FAKE-PEER OK" fake-peer.log
+            DISPLAY=:99 scrot desktop-screenshot.png || echo "desktop screenshot failed"
+            cat desktop.log
+            grep -q "paired with" desktop.log
+            grep -q "ping: hello from phone" desktop.log
+            grep -q "pong received" desktop.log
+            grep -q "glassconnect-ci-hello.txt" desktop.log
+            kill $(cat desktop.pid) || true
+            echo "REAL-DESKTOP PAIRING OK"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: android-screenshot, path: android-screenshot.png, if-no-files-found: ignore}
+        with:
+          name: v022-screenshots
+          path: |
+            android-screenshot.png
+            desktop-screenshot.png
+            desktop.log
+          if-no-files-found: ignore

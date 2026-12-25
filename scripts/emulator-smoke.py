@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Emulator smoke: install APK, launch, screenshot, connect by direct IP
-to scripts/fake_peer.py on the host (10.0.2.2) and let it verify pairing.
+"""Emulator smoke against the REAL desktop binary (CI).
+
+The desktop runs on the CI host under Xvfb with
+GLASSCONNECT_AUTO_ACCEPT=1 (test-only hook, off by default) listening on
+1717. This script installs the APK, connects by direct IP to 10.0.2.2:1717
+(the host), accepts pairing on the phone if the dialog shows, then asserts:
+paired state, desktop->phone ping/clipboard/file (CI probe), and
+phone->desktop ping via the Controls tab. Screenshots the paired phone UI.
 Usage: emulator-smoke.py <apk> <screenshot.png>
 """
 import re, subprocess, sys, time, xml.etree.ElementTree as ET
 
 APK, SHOT = sys.argv[1], sys.argv[2]
+PKG = "com.yoshi507.glassconnect"
 
 def adb(*args, check=True):
     r = subprocess.run(["adb", *args], capture_output=True, text=True)
@@ -17,78 +24,135 @@ def dump():
     adb("shell", "uiautomator", "dump", "/sdcard/ui.xml", check=False)
     return adb("exec-out", "cat", "/sdcard/ui.xml", check=False)
 
-def find(xml, text):
+def texts(xml):
+    try:
+        return [(n.get("text") or "") for n in ET.fromstring(xml).iter("node")]
+    except Exception:
+        return []
+
+def find(xml, text, exact=False):
     try:
         root = ET.fromstring(xml)
     except Exception:
         return None
     for node in root.iter("node"):
-        if text in (node.get("text") or "") or text in (node.get("content-desc") or ""):
+        t = node.get("text") or ""
+        d = node.get("content-desc") or ""
+        if (t == text or d == text) if exact else (text in t or text in d):
             m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
             if m:
                 x1, y1, x2, y2 = map(int, m.groups())
                 return (x1 + x2) // 2, (y1 + y2) // 2
     return None
 
-def tap_text(text, timeout=30):
+def tap(pos):
+    adb("shell", "input", "tap", str(pos[0]), str(pos[1]))
+
+def tap_text(text, timeout=30, exact=False):
     end = time.time() + timeout
     while time.time() < end:
-        pos = find(dump(), text)
+        pos = find(dump(), text, exact)
         if pos:
-            adb("shell", "input", "tap", str(pos[0]), str(pos[1]))
-            print("tapped", text, pos, flush=True)
-            return True
+            tap(pos); print("tapped", text, pos, flush=True); return True
         time.sleep(1)
-    print("not found:", text)
-    return False
+    print("not found:", text); return False
+
+def wait_text(text, timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        if any(text in t for t in texts(dump())):
+            print("saw:", text, flush=True); return True
+        time.sleep(1)
+    print("never saw:", text); return False
+
+def screenshot(path):
+    with open(path, "wb") as f:
+        f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"],
+                               capture_output=True).stdout)
+    print("screenshot saved", path)
 
 print(adb("install", "-r", APK))
-adb("shell", "pm", "grant", "com.yoshi507.glassconnect",
-    "android.permission.POST_NOTIFICATIONS", check=False)
-adb("shell", "am", "start", "-n", "com.yoshi507.glassconnect/.MainActivity")
+adb("shell", "pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check=False)
+adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity")
 time.sleep(6)
-xml = dump()
-assert "GlassConnect" in xml, "app title not on screen"
+assert "GlassConnect" in dump(), "app title not on screen"
 print("PASS launch")
-# Scroll down to direct-IP field if needed
-for _ in range(4):
+# Direct-IP connect to the real desktop on the host.
+for _ in range(5):
     if find(dump(), "192.168.1.10"):
         break
-    adb("shell", "input", "swipe", "500", "1600", "500", "700", "300")
-    time.sleep(1)
-if tap_text("192.168.1.10"):
-    time.sleep(1)
-    adb("shell", "input", "text", "10.0.2.2:1717")
-    time.sleep(1)
-    adb("shell", "input", "keyevent", "111")  # ESC closes keyboard
-    time.sleep(1)
-    # The direct-IP Connect button is the last visible "Connect"
+    adb("shell", "input", "swipe", "500", "1600", "500", "700", "300"); time.sleep(1)
+assert tap_text("192.168.1.10"), "direct IP field not found"
+time.sleep(1)
+adb("shell", "input", "text", "10.0.2.2:1717"); time.sleep(1)
+adb("shell", "input", "keyevent", "111"); time.sleep(1)  # ESC closes keyboard
+# Last visible exact "Connect" is the direct-IP button.
+positions = []
+for node in ET.fromstring(dump()).iter("node"):
+    if (node.get("text") or "") == "Connect":
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            positions.append(((x1 + x2) // 2, (y1 + y2) // 2))
+assert positions, "Connect button not found"
+tap(positions[-1]); print("tapped Connect", positions[-1], flush=True)
+
+# Pairing: desktop auto-accepts (CI hook); phone may still show its dialog
+# first — accept it if it appears, until the device shows Paired.
+paired = False
+end = time.time() + 90
+while time.time() < end:
     xml = dump()
-    positions = []
-    try:
-        for node in ET.fromstring(xml).iter("node"):
-            if (node.get("text") or "") == "Connect":
-                m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
-                if m:
-                    x1, y1, x2, y2 = map(int, m.groups())
-                    positions.append(((x1 + x2) // 2, (y1 + y2) // 2))
-    except Exception as e:
-        print("parse ui failed", e)
-    if positions:
-        x, y = positions[-1]
-        adb("shell", "input", "tap", str(x), str(y))
-        print("tapped Connect", x, y, flush=True)
-    else:
-        print("Connect button not found")
-time.sleep(8)
-with open(SHOT, "wb") as f:
-    f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"],
-                           capture_output=True).stdout)
-log = adb("logcat", "-d", check=False)
-crashes = [l for l in log.splitlines()
-           if "FATAL EXCEPTION" in l and "glassconnect" in log]
-print("screenshot saved", SHOT)
-pid = adb("shell", "pidof", "com.yoshi507.glassconnect", check=False).strip()
+    ts = texts(xml)
+    if any(t.strip() == "Paired" for t in ts):
+        paired = True; break
+    pos = find(xml, "Codes match")
+    if pos:
+        tap(pos); print("tapped Codes match — pair", flush=True)
+    time.sleep(2)
+screenshot(SHOT)
+assert paired, "phone never reached Paired state"
+print("PASS paired with real desktop")
+
+# Desktop CI probe: ping + clipboard + file. File lands in Downloads.
+deadline = time.time() + 60
+found = ""
+while time.time() < deadline:
+    found = adb("shell", "ls", "/sdcard/Download/GlassConnect/", check=False)
+    if "glassconnect-ci-hello.txt" in found:
+        break
+    time.sleep(2)
+print("Downloads/GlassConnect:", found.strip())
+assert "glassconnect-ci-hello.txt" in found, "CI probe file not received on phone"
+print("PASS file desktop->phone")
+
+# Phone -> desktop ping via Controls tab.
+assert tap_text("Controls", timeout=15), "Controls tab not found"
+time.sleep(2)
+assert tap_text("Ping", timeout=15, exact=True), "Ping button not found"
+time.sleep(3)
+# Back to Devices and scroll to the log to assert probe receipts.
+assert tap_text("Devices", timeout=15), "Devices tab not found"
+time.sleep(1)
+log_text = ""
+for _ in range(8):
+    log_text += "\n".join(texts(dump())) + "\n"
+    adb("shell", "input", "swipe", "500", "1700", "500", "600", "300"); time.sleep(1)
+log_text += "\n".join(texts(dump()))
+print("---- phone log excerpt ----")
+for line in log_text.splitlines():
+    if any(k in line for k in ("paired", "ping", "pong", "clipboard", "file saved", "CI")):
+        print(line)
+for needle, label in [
+    ("clipboard received", "clipboard desktop->phone"),
+    ("pong received", "ping phone->desktop (pong back)"),
+    ("ping: ci hello from desktop", "ping desktop->phone"),
+    ("file saved to Downloads/GlassConnect/glassconnect-ci-hello.txt", "file saved log"),
+]:
+    assert needle in log_text, f"missing in phone log: {needle}"
+    print("PASS", label)
+screenshot(SHOT)
+pid = adb("shell", "pidof", PKG, check=False).strip()
 assert pid, "app process not running after smoke"
 print("PASS process alive pid", pid)
-print("EMULATOR SMOKE OK")
+print("EMULATOR SMOKE OK (real desktop peer)")

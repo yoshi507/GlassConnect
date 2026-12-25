@@ -113,35 +113,55 @@ object Crypto {
         return "%06d".format((v.toLong() and 0xffffffffL) % 1_000_000)
     }
 
+    /**
+     * One direction of a session. Send: counter from 0, strictly ordered
+     * by the caller's per-connection lock. Receive: reorder-tolerant
+     * window (PROTOCOL.md §7, mirrors Rust) — frames may arrive out of
+     * order/gapped within 1024 of the smallest unseen counter; replays,
+     * wrong direction, beyond-window and auth failures are rejected and
+     * a failed frame does not consume its counter.
+     */
     class Half(private val key: ByteArray, private val direction: Int) {
         private var counter: Long = 0
-        private fun nonce(): ByteArray {
+        private var smallestUnseen: Long = 0
+        private val seen = HashSet<Long>()
+        private fun nonceFor(c: Long): ByteArray {
             val n = ByteArray(12)
             n[0] = (direction ushr 24).toByte(); n[1] = (direction ushr 16).toByte()
             n[2] = (direction ushr 8).toByte(); n[3] = direction.toByte()
-            for (i in 0 until 8) n[4 + i] = (counter ushr (56 - 8 * i)).toByte()
+            for (i in 0 until 8) n[4 + i] = (c ushr (56 - 8 * i)).toByte()
             return n
         }
         @Synchronized
         fun encrypt(plain: ByteArray): ByteArray {
+            val n = nonceFor(counter)
             val cipher = Cipher.getInstance("ChaCha20-Poly1305")
-            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce()))
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(n))
             val ct = cipher.doFinal(plain)
-            val out = nonce() + ct
             counter++
-            return out
+            return n + ct
         }
         @Synchronized
         fun decrypt(wire: ByteArray): ByteArray {
             require(wire.size >= 12) { "frame too short" }
             val nonce = wire.copyOfRange(0, 12)
-            require(nonce.contentEquals(nonce())) { "replay/out-of-order frame" }
+            val dir = ((nonce[0].toInt() and 0xff) shl 24) or
+                ((nonce[1].toInt() and 0xff) shl 16) or
+                ((nonce[2].toInt() and 0xff) shl 8) or (nonce[3].toInt() and 0xff)
+            require(dir == direction) { "wrong direction tag" }
+            var c = 0L
+            for (i in 0 until 8) c = (c shl 8) or (nonce[4 + i].toLong() and 0xff)
+            require(c >= smallestUnseen) { "replay/below window counter $c" }
+            require(c < smallestUnseen + WINDOW) { "counter $c beyond reorder window" }
+            require(c !in seen) { "replay counter $c" }
             val cipher = Cipher.getInstance("ChaCha20-Poly1305")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce))
-            val pt = cipher.doFinal(wire.copyOfRange(12, wire.size))
-            counter++
+            val pt = cipher.doFinal(wire.copyOfRange(12, wire.size)) // auth fail: counter not consumed
+            seen.add(c)
+            while (seen.remove(smallestUnseen)) smallestUnseen++
             return pt
         }
+        companion object { const val WINDOW = 1024L }
     }
 
     // ---- framing: 4-byte BE length + payload, max 64 MiB ----

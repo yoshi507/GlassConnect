@@ -78,14 +78,40 @@ class NetService : Service() {
         val peerId: String, val name: String, val type: String, val pubkey: String,
         val pairingCode: String, val trust: String, val addr: String,
         val socket: Socket, val out: DataOutputStream, val send: Crypto.Half,
-        @Volatile var paired: Boolean,
+        val initiator: Boolean,
+        @Volatile var state: PairState,
     ) {
+        /** Mutual pairing only — local trust alone is never "paired". */
+        val paired: Boolean get() = state == PairState.PAIRED
+        /** Encrypt+write must be atomic: the peer expects counters in
+         *  strict order, so two threads encrypting (counter n, n+1) and
+         *  writing out of order desyncs the session ("decrypt failed"). */
+        private val sendLock = Any()
+        /** User-intent messages held until pairing completes. */
+        val queue = ArrayDeque<JSONObject>()
+        /** Announce-state received pre-pair (latest per type), replayed
+         *  on accept — mirrors Rust PairingGate. */
+        val prePair = LinkedHashMap<String, JSONObject>()
+        @Volatile var sentPairRequest = false
+        @Volatile var prePairSurfaced = false
+        @Volatile var superseded = false
+        /** Inbound messages processed in wire order, off the read loop. */
+        val inbox = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "glass-inbox").apply { isDaemon = true }
+        }
         fun sendMsg(json: JSONObject) {
-            val wire = send.encrypt(json.toString().toByteArray(Charsets.UTF_8))
-            Crypto.writeFrame(out, wire)
+            synchronized(sendLock) {
+                val wire = send.encrypt(json.toString().toByteArray(Charsets.UTF_8))
+                Crypto.writeFrame(out, wire)
+            }
         }
     }
     private val conns = ConcurrentHashMap<String, Conn>()
+    /** Addrs with an outbound attempt in flight (connect dedupe). */
+    private val connecting = ConcurrentHashMap.newKeySet<String>()
+    /** Per-addr failure streak + last attempt, for reconnect backoff. */
+    private val failures = ConcurrentHashMap<String, Int>()
+    private val lastAttempt = ConcurrentHashMap<String, Long>()
     private val discovered = ConcurrentHashMap<String, DeviceUi>()
     private val incomingFiles = ConcurrentHashMap<String, Incoming>()
     private val outgoingFiles = ConcurrentHashMap<String, Outgoing>()
@@ -234,7 +260,8 @@ class NetService : Service() {
                             discovered[id] = DeviceUi(id, o.optString("name", "Device"),
                                 o.optString("type", "desktop"), addr,
                                 connected = conns.containsKey(id),
-                                paired = conns[id]?.paired ?: store.trusted().containsKey(id),
+                                paired = conns[id]?.paired ?: false,
+                                trusted = store.trusted().containsKey(id),
                                 trust = trustOf(id, o.optString("pubkey")),
                                 pairingCode = conns[id]?.pairingCode ?: "",
                                 battery = existing?.battery ?: "",
@@ -259,17 +286,37 @@ class NetService : Service() {
         return if (t.pubkey == pubkey) "trusted" else "pubkey_changed"
     }
 
+    private fun uiStateOf(c: Conn?): String = when (c?.state) {
+        PairState.PAIRED -> "paired"
+        PairState.AWAITING_PEER_ACCEPT -> "awaiting_peer"
+        PairState.AWAITING_LOCAL_ACCEPT -> "awaiting_local"
+        PairState.AWAITING_PAIR_REQUEST -> "connecting"
+        PairState.REJECTED -> "rejected"
+        null -> "online"
+    }
+
     private fun refreshDevices() {
+        val trustedIds = store.trusted().keys
         val list = discovered.values.map { d ->
             val c = conns[d.id]
-            d.copy(connected = c != null, paired = c?.paired ?: store.trusted().containsKey(d.id),
-                pairingCode = c?.pairingCode ?: d.pairingCode,
-                trust = c?.trust ?: d.trust)
+            d.copy(connected = c != null, paired = c?.paired ?: false,
+                trusted = d.id in trustedIds,
+                state = if (c != null) uiStateOf(c)
+                        else if (d.id in trustedIds) "offline" else "online",
+                pairingCode = if (c != null && !c.paired) c.pairingCode else "",
+                trust = c?.trust ?: d.trust,
+                // Stale feature data must not outlive the paired session.
+                battery = if (c?.paired == true) d.battery else "",
+                capabilities = if (c?.paired == true) d.capabilities else emptyList(),
+                commandNames = if (c?.paired == true) d.commandNames else emptyList(),
+                connectivity = if (c?.paired == true) d.connectivity else "")
         }.sortedBy { it.name.lowercase() }
-        // Include connected/trusted peers not currently discovered.
+        // Include connected peers not currently discovered.
         val extra = conns.values.filter { c -> list.none { it.id == c.peerId } }.map { c ->
             DeviceUi(c.peerId, c.name, c.type, c.addr, connected = true, paired = c.paired,
-                trust = c.trust, pairingCode = c.pairingCode)
+                trusted = c.peerId in trustedIds, trust = c.trust,
+                state = uiStateOf(c),
+                pairingCode = if (c.paired) "" else c.pairingCode)
         }
         AppState.update { st ->
             st.copy(devices = (list + extra).sortedBy { it.name.lowercase() },
@@ -293,28 +340,53 @@ class NetService : Service() {
     }
 
     fun connect(addr: String) {
+        val target = addr.trim()
+        // Dedupe: already connected to (or connecting to) this peer/addr.
+        val known = discovered.values.firstOrNull { it.addr == target }
+        if (known != null && conns.containsKey(known.id)) {
+            AppState.log("already connected to ${known.name}"); return
+        }
+        if (!connecting.add(target)) { AppState.log("connection to $target already in progress"); return }
+        // Backoff: repeated failures/rejections must not become a spam loop.
+        val waitMs = maxOf(Pairing.backoffMs(failures[target] ?: 0), 2_000L) -
+            (System.currentTimeMillis() - (lastAttempt[target] ?: 0L))
+        if (waitMs > 0) {
+            connecting.remove(target)
+            AppState.log("waiting ${waitMs / 1000 + 1}s before retrying $target (backoff)")
+            return
+        }
+        lastAttempt[target] = System.currentTimeMillis()
         pool.execute {
             try {
-                val parts = addr.trim().split(":")
+                val parts = target.split(":")
                 val host = parts[0]; val port = parts.getOrNull(1)?.toIntOrNull() ?: PORT
                 val socket = Socket()
                 socket.connect(InetSocketAddress(host, port), 8000)
-                handleSocket(socket, initiator = true)
+                handleSocket(socket, initiator = true, dialAddr = target)
             } catch (e: Exception) {
-                AppState.log("connect $addr failed: ${e.message}")
+                failures[target] = (failures[target] ?: 0) + 1
+                AppState.log("connect $target failed: ${e.message}")
+            } finally {
+                connecting.remove(target)
             }
         }
     }
     fun disconnect(peerId: String) {
-        conns.remove(peerId)?.let { try { it.socket.close() } catch (_: Exception) {} }
+        conns.remove(peerId)?.let {
+            synchronized(it.queue) { it.queue.clear() }
+            try { it.socket.close() } catch (_: Exception) {}
+        }
         if (screenPeer == peerId) { screenShare?.stop(); screenPeer = null }
+        AppState.update { if (it.pendingPairId == peerId) it.copy(pendingPairId = null) else it }
         refreshDevices()
     }
 
-    private fun handleSocket(socket: Socket, initiator: Boolean) {
+    private fun handleSocket(socket: Socket, initiator: Boolean, dialAddr: String? = null) {
         var peerId: String? = null
+        var conn: Conn? = null
         try {
             socket.tcpNoDelay = true
+            socket.soTimeout = 10_000 // handshake must not hang half-open
             val inp = DataInputStream(socket.getInputStream())
             val out = DataOutputStream(socket.getOutputStream())
             val myNonce = Crypto.randomBytes(16)
@@ -333,77 +405,205 @@ class NetService : Service() {
                 require(peerHello.optString("type") == "hello") { "expected hello" }
                 Crypto.writeFrame(out, hello.toString().toByteArray())
             }
+            socket.soTimeout = 0
             peerId = peerHello.getString("id")
+            require(peerId != store.deviceId) { "peer presented our own id" }
             val peerPub = Crypto.unb64(peerHello.getString("pubkey"))
             val peerNonce = Crypto.unb64(peerHello.getString("nonce"))
             require(peerPub.size == 32 && peerNonce.size == 16) { "bad peer key/nonce" }
             val shared = Crypto.x25519(store.secret, peerPub)
+            // Session key + direction tags exactly as PROTOCOL.md / Rust:
+            // salt = nonce_initiator || nonce_responder, initiator sends
+            // direction 0, responder direction 1, counters from 0.
             val key = if (initiator) Crypto.deriveSessionKey(shared, myNonce, peerNonce)
                       else Crypto.deriveSessionKey(shared, peerNonce, myNonce)
             val code = Crypto.pairingCode(key)
             val trust = trustOf(peerId, peerHello.getString("pubkey"))
-            val conn = Conn(peerId, peerHello.optString("name", "Device"),
+            val c = Conn(peerId, peerHello.optString("name", "Device"),
                 peerHello.optString("device_type", "desktop"),
                 peerHello.getString("pubkey"), code, trust,
                 socket.remoteSocketAddress.toString(), socket, out,
                 Crypto.Half(key, if (initiator) 0 else 1),
-                paired = trust == "trusted")
-            conns[peerId] = conn
-            discovered.putIfAbsent(peerId, DeviceUi(peerId, conn.name, conn.type, conn.addr))
+                initiator = initiator,
+                state = if (initiator) PairState.AWAITING_PEER_ACCEPT
+                        else PairState.AWAITING_PAIR_REQUEST)
+            conn = c
+            // Single-connection dedupe: if we already have a live socket to
+            // this peer (simultaneous connect both ways), both ends keep
+            // the one initiated by the smaller device id, close the other.
+            val existing = conns.putIfAbsent(peerId, c)
+            if (existing != null && !existing.socket.isClosed) {
+                if (Pairing.keepNewConnection(store.deviceId, peerId, existing.initiator, initiator)) {
+                    existing.superseded = true
+                    conns[peerId] = c
+                    try { existing.socket.close() } catch (_: Exception) {}
+                    AppState.log("replaced duplicate connection to ${c.name}")
+                } else {
+                    c.superseded = true
+                    try { socket.close() } catch (_: Exception) {}
+                    return
+                }
+            }
+            discovered.putIfAbsent(peerId, DeviceUi(peerId, c.name, c.type, c.addr))
             AppState.update { it.copy(selectedId = it.selectedId ?: peerId) }
             refreshDevices()
-            AppState.log("connected to ${conn.name} — ${if (conn.paired) "trusted" else "not paired yet, code $code"}")
+            AppState.log("connected to ${c.name} — pairing code $code" +
+                if (trust == "trusted") " (trusted key, confirming pairing)" else " (not paired yet)")
             if (trust == "pubkey_changed") {
-                AppState.log("WARNING: ${conn.name} presented a DIFFERENT key than trusted — re-pair only if you expect this")
-                alertNotification("GlassConnect key changed", "${conn.name} presented a different key. Check before pairing.")
+                AppState.log("WARNING: ${c.name} presented a DIFFERENT key than trusted — re-pair only if you expect this")
+                alertNotification("GlassConnect key changed", "${c.name} presented a different key. Check before pairing.")
             }
-            updateNotification("Connected to ${conn.name}${if (conn.paired) "" else " (pairing)"}")
-            if (conn.paired) announceSelf(conn)
-            else if (initiator) {
-                conn.sendMsg(msg("pair_request", "name" to store.deviceName))
-                AppState.log("pairing code $code — accept on ${conn.name} if it matches")
+            updateNotification("Connected to ${c.name} (pairing)")
+            if (trust != "trusted" || initiator) {
+                // Either side asks exactly once per connection when not
+                // paired locally (asymmetric trust: the trusting peer
+                // never asks, so the other side must). Initiator also
+                // re-confirms a trusted key; a peer that still trusts us
+                // auto-accepts, one that unpaired us shows its dialog
+                // instead of silently rejecting an announce burst.
+                c.sentPairRequest = true
+                c.state = PairState.AWAITING_PEER_ACCEPT
+                c.sendMsg(msg("pair_request", "name" to store.deviceName))
+                AppState.log("pairing code $code — accept on ${c.name} or here if it matches")
+                refreshDevices()
             }
             val recv = Crypto.Half(key, if (initiator) 1 else 0)
             while (running && !socket.isClosed) {
                 val wire = Crypto.readFrame(inp)
-                val plain = recv.decrypt(wire)
+                val plain = try {
+                    recv.decrypt(wire)
+                } catch (e: Exception) {
+                    // Counter desync / auth failure: this session cannot
+                    // resync. Close once; backoff stops a reconnect loop.
+                    AppState.log("decrypt/auth failed from ${c.name} (${e.message}) — closing session")
+                    dialAddr?.let { failures[it] = (failures[it] ?: 0) + 1 }
+                    break
+                }
                 val json = JSONObject(String(plain, Charsets.UTF_8))
                 val type = json.optString("type")
-                if (!conn.paired && type !in listOf("pair_request", "pair_accept", "pair_reject")) {
-                    AppState.log("rejected $type from unpaired peer ${conn.name}")
-                    continue
+                when (Pairing.inbound(c.state, type, trust == "trusted")) {
+                    Pairing.Inbound.QUEUE_ANNOUNCE, Pairing.Inbound.DROP -> {
+                        // Pre-pair feature traffic: never disconnect, never
+                        // deliver, never log per message. Hold announce
+                        // state for replay; surface the accept dialog —
+                        // the peer probably already trusts us.
+                        if (type in Pairing.ANNOUNCE_STATE) {
+                            synchronized(c.prePair) { c.prePair[type] = json }
+                        }
+                        if (!c.prePairSurfaced) {
+                            c.prePairSurfaced = true
+                            c.state = PairState.AWAITING_LOCAL_ACCEPT
+                            AppState.update { it.copy(pendingPairId = c.peerId,
+                                selectedId = c.peerId) }
+                            AppState.log("${c.name} sent $type before pairing — it may " +
+                                "already trust this phone. Check code ${c.pairingCode} " +
+                                "matches and accept to pair.")
+                            alertNotification("GlassConnect pairing",
+                                "${c.name} wants to pair. Code ${c.pairingCode} — " +
+                                "open GlassConnect to accept only if it matches.")
+                            refreshDevices()
+                        }
+                        continue
+                    }
+                    Pairing.Inbound.CONFIRM_THEN_PROCESS -> {
+                        // Trusted peer already sending features = it trusts
+                        // us too (announce-first behaviour).
+                        confirmPaired(c, "peer confirmed pairing")
+                    }
+                    Pairing.Inbound.PROCESS -> {}
                 }
-                if (type == "pair_accept") conn.paired = true
-                pool.execute { handleMessage(conn, json) }
+                // Wire-order processing: pair_accept must land before the
+                // feature messages that follow it.
+                c.inbox.execute { handleMessage(c, json) }
             }
         } catch (e: Exception) {
-            if (running) AppState.log("connection ${peerId ?: ""} ended: ${e.message}")
+            if (running && conn?.superseded != true) {
+                AppState.log("connection ${peerId ?: ""} ended: ${e.message}")
+                dialAddr?.let { failures[it] = (failures[it] ?: 0) + 1 }
+            }
         } finally {
-            peerId?.let { id ->
-                conns.remove(id)
-                if (screenPeer == id) { screenShare?.stop(); screenPeer = null }
-                AppState.update { if (it.pendingPairId == id) it.copy(pendingPairId = null) else it }
+            conn?.let { c ->
+                c.inbox.shutdown()
+                synchronized(c.queue) { c.queue.clear() }
+                // Only remove if WE are still the registered connection —
+                // a superseded socket must not evict its replacement.
+                if (conns.remove(c.peerId, c)) {
+                    if (screenPeer == c.peerId) { screenShare?.stop(); screenPeer = null }
+                    AppState.update {
+                        if (it.pendingPairId == c.peerId) it.copy(pendingPairId = null) else it
+                    }
+                }
             }
             try { socket.close() } catch (_: Exception) {}
             refreshDevices()
-            updateNotification("Listening for your paired devices on Wi-Fi")
+            if (conns.isEmpty()) updateNotification("Listening for your paired devices on Wi-Fi")
         }
+    }
+
+    /**
+     * Enter PAIRED (mutual) exactly once: announce self, then flush queued
+     * user-intent messages. Callers send pair_accept BEFORE this when they
+     * are the accepting side, so the peer unblocks before our features.
+     */
+    private fun confirmPaired(conn: Conn, reason: String) {
+        synchronized(conn) {
+            if (conn.paired) return
+            conn.state = PairState.PAIRED
+        }
+        // Remember trust + clear reconnect backoff for this peer.
+        val trusted = store.trusted()
+        if (trusted[conn.peerId]?.pubkey != conn.pubkey) {
+            trusted[conn.peerId] = Trusted(conn.peerId, conn.name, conn.type, conn.pubkey)
+            store.saveTrusted(trusted)
+        }
+        discovered.values.firstOrNull { it.id == conn.peerId }?.let { failures.remove(it.addr) }
+        AppState.update { if (it.pendingPairId == conn.peerId) it.copy(pendingPairId = null) else it }
+        AppState.log("paired with ${conn.name} ($reason)")
+        updateNotification("Connected to ${conn.name}")
+        announceSelf(conn)
+        val queued = synchronized(conn.queue) {
+            val q = conn.queue.toList(); conn.queue.clear(); q
+        }
+        queued.forEach { sendTo(conn, it) }
+        if (queued.isNotEmpty()) AppState.log("sent ${queued.size} queued message(s) to ${conn.name}")
+        val replay = synchronized(conn.prePair) {
+            val r = conn.prePair.values.toList(); conn.prePair.clear(); r
+        }
+        replay.forEach { handleMessage(conn, it) }
+        refreshDevices()
     }
 
     fun send(peerId: String, json: JSONObject): Boolean {
         val conn = conns[peerId] ?: run { AppState.log("not connected"); return false }
-        if (!conn.paired && json.optString("type") !in listOf("pair_request", "pair_accept", "pair_reject")) {
-            AppState.log("pair first — message not sent"); return false
-        }
-        return try { conn.sendMsg(json); true } catch (e: Exception) {
-            AppState.log("send failed: ${e.message}"); false
-        }
+        return sendTo(conn, json)
     }
-    private fun sendTo(conn: Conn, json: JSONObject) {
-        try { conn.sendMsg(json) } catch (e: Exception) { AppState.log("send failed: ${e.message}") }
+
+    /**
+     * Central outgoing gate — EVERY feature message goes through here.
+     * Before mutual pairing: pair_* sends, ephemeral status is suppressed
+     * (re-announced once paired), user-intent actions queue and flush on
+     * pair_accept. Nothing feature-shaped reaches an unpaired peer.
+     */
+    private fun sendTo(conn: Conn, json: JSONObject): Boolean {
+        val type = json.optString("type")
+        return when (Pairing.gate(conn.state, type)) {
+            Pairing.Gate.SEND -> try { conn.sendMsg(json); true } catch (e: Exception) {
+                AppState.log("send $type failed: ${e.message}"); false
+            }
+            Pairing.Gate.QUEUE -> {
+                synchronized(conn.queue) {
+                    if (conn.queue.size >= 32) conn.queue.removeFirst()
+                    conn.queue.addLast(json)
+                }
+                AppState.log("$type queued — will send once pairing with ${conn.name} completes")
+                true
+            }
+            Pairing.Gate.SUPPRESS -> false
+        }
     }
 
     private fun announceSelf(conn: Conn) {
+        if (!conn.paired) return // never announce to an unpaired peer
         val features = Store.FEATURES.map { it.first }.filter { store.toggle(it) }
         sendTo(conn, msg("capabilities", "features" to JSONArray(features)))
         sendTo(conn, msg("command_list", "names" to JSONArray(store.commands().map { it.name })))
@@ -416,26 +616,28 @@ class NetService : Service() {
     fun announceAll() { conns.values.filter { it.paired }.forEach { announceSelf(it) } }
 
     // ------------------------------------------------------------ pairing
+    /** Local user accepted the code dialog. */
     fun pairAccept(peerId: String) {
         val conn = conns[peerId] ?: return
-        val trusted = store.trusted()
-        trusted[peerId] = Trusted(peerId, conn.name, conn.type, conn.pubkey)
-        store.saveTrusted(trusted)
-        conn.paired = true
-        sendTo(conn, msg("pair_accept"))
-        AppState.update { it.copy(pendingPairId = null) }
-        AppState.log("paired with ${conn.name}")
-        announceSelf(conn); refreshDevices()
+        if (conn.paired || conn.state != PairState.AWAITING_LOCAL_ACCEPT) return
+        // pair_accept first (allowed unpaired), then features may flow.
+        try { conn.sendMsg(msg("pair_accept")) } catch (e: Exception) {
+            AppState.log("pair_accept send failed: ${e.message}"); return
+        }
+        confirmPaired(conn, "you accepted the matching code")
     }
     fun pairReject(peerId: String) {
-        conns[peerId]?.let { sendTo(it, msg("pair_reject")) }
+        conns[peerId]?.let {
+            it.state = PairState.REJECTED
+            try { it.sendMsg(msg("pair_reject")) } catch (_: Exception) {}
+        }
         AppState.update { it.copy(pendingPairId = null) }
         AppState.log("pairing rejected")
         disconnect(peerId)
     }
     fun unpair(peerId: String) {
         val trusted = store.trusted(); trusted.remove(peerId); store.saveTrusted(trusted)
-        conns[peerId]?.paired = false
+        conns[peerId]?.state = PairState.REJECTED
         AppState.log("unpaired — that device must pair again with a matching code")
         disconnect(peerId); refreshDevices()
     }
@@ -751,24 +953,54 @@ class NetService : Service() {
 
     // ------------------------------------------------------------ incoming
     private fun handleMessage(conn: Conn, json: JSONObject) {
+        if (conn.superseded || conns[conn.peerId] !== conn) return // stale duplicate
         val type = json.optString("type")
         fun on(feature: String) = store.toggle(feature)
         when (type) {
             "pair_request" -> {
-                AppState.update { it.copy(pendingPairId = conn.peerId, selectedId = conn.peerId) }
-                AppState.log("pair request from ${json.optString("name", conn.name)} — code ${conn.pairingCode}")
-                alertNotification("GlassConnect pairing",
-                    "${conn.name} wants to pair. Code ${conn.pairingCode} — open GlassConnect to accept only if it matches.")
+                when {
+                    conn.paired -> {
+                        // Idempotent re-confirm (asymmetric trust heal):
+                        // peer asks again because it never saved trust.
+                        try { conn.sendMsg(msg("pair_accept")) } catch (_: Exception) {}
+                        announceSelf(conn)
+                    }
+                    conn.trust == "trusted" -> {
+                        // Known key, already user-approved once: auto-accept
+                        // so trusted reconnects need no dialog either side.
+                        try { conn.sendMsg(msg("pair_accept")) } catch (_: Exception) {}
+                        confirmPaired(conn, "trusted device reconnected")
+                    }
+                    else -> {
+                        conn.state = PairState.AWAITING_LOCAL_ACCEPT
+                        AppState.update { it.copy(pendingPairId = conn.peerId, selectedId = conn.peerId) }
+                        AppState.log("pair request from ${json.optString("name", conn.name)} — code ${conn.pairingCode}")
+                        alertNotification("GlassConnect pairing",
+                            "${conn.name} wants to pair. Code ${conn.pairingCode} — open GlassConnect to accept only if it matches.")
+                        refreshDevices()
+                    }
+                }
             }
             "pair_accept" -> {
-                val trusted = store.trusted()
-                trusted[conn.peerId] = Trusted(conn.peerId, conn.name, conn.type, conn.pubkey)
-                store.saveTrusted(trusted)
-                conn.paired = true
-                AppState.log("paired with ${conn.name}")
-                announceSelf(conn); refreshDevices()
+                // Only meaningful as the answer to OUR pair_request; an
+                // unsolicited accept must never create trust.
+                when {
+                    conn.paired -> announceSelf(conn) // idempotent re-confirm
+                    conn.sentPairRequest -> confirmPaired(conn, "${conn.name} accepted")
+                    else -> AppState.log("ignored unsolicited pair_accept from ${conn.name}")
+                }
             }
-            "pair_reject" -> AppState.log("pairing rejected by ${conn.name}")
+            "pair_reject" -> {
+                conn.state = PairState.REJECTED
+                synchronized(conn.queue) { conn.queue.clear() }
+                AppState.log("pairing rejected by ${conn.name} — not retrying automatically")
+                discovered.values.firstOrNull { it.id == conn.peerId }?.let {
+                    failures[it.addr] = (failures[it.addr] ?: 0) + 1
+                    lastAttempt[it.addr] = System.currentTimeMillis()
+                }
+                refreshDevices()
+                disconnect(conn.peerId)
+            }
             "ping" -> {
                 AppState.log("ping: ${json.optString("msg")}")
                 sendTo(conn, msg("pong"))

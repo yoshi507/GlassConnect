@@ -15,21 +15,62 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -50,7 +91,6 @@ class MainActivity : ComponentActivity() {
         val stream: Uri? = if (Build.VERSION.SDK_INT >= 33)
             intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
         else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        // Wait briefly for the service, then send to the selected paired peer.
         Thread {
             repeat(20) { if (NetService.instance != null) return@repeat; Thread.sleep(250) }
             val svc = NetService.instance ?: return@Thread
@@ -65,63 +105,220 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// ------------------------------------------------------------------ theme
+private val Bg = Color(0xFF0B1220)
+private val CardBg = Color(0xFF131C2E)
+private val CardSelected = Color(0xFF1D3557)
+private val Ink = Color(0xFFE5EDF7)
+private val Muted = Color(0xFF9FB3C8)
+private val Accent = Color(0xFF60A5FA)
+private val Green = Color(0xFF4ADE80)
+private val Amber = Color(0xFFFBBF24)
+private val Red = Color(0xFFF87171)
+private val AmberCard = Color(0xFF3B2F0B)
+
 @Composable
 fun GlassApp() {
     val context = LocalContext.current
     val store = remember { Store(context) }
     val state by AppState.flow.collectAsState()
-    var tab by remember { mutableStateOf(0) }
-    val svc = NetService.instance
+    var tab by rememberSaveable { mutableStateOf(0) }
     val selected = state.devices.firstOrNull { it.id == state.selectedId }
+    val version = remember {
+        try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+        catch (_: Exception) { null } ?: "0.2.2"
+    }
+    val tabs = listOf("Devices" to "◉", "Controls" to "✦", "Screen" to "▣",
+        "More" to "☰", "Setup" to "⚙")
 
     MaterialTheme(colorScheme = darkColorScheme(
-        primary = Color(0xFF60A5FA), background = Color(0xFF0B1220),
-        surface = Color(0xFF131C2E), onBackground = Color(0xFFE5EDF7),
-        onSurface = Color(0xFFE5EDF7))) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().padding(16.dp)) {
-                Text("GlassConnect", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("Your phone ↔ your computers. LAN only, encrypted, paired devices only.",
-                    fontSize = 13.sp, color = Color(0xFF9FB3C8))
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()) {
-                    listOf("Devices", "Controls", "Screen", "More", "Setup").forEachIndexed { i, label ->
-                        FilterChip(selected = tab == i, onClick = { tab = i },
-                            label = { Text(label, fontSize = 12.sp) })
+        primary = Accent, background = Bg, surface = CardBg,
+        onBackground = Ink, onSurface = Ink, onPrimary = Color(0xFF08111F))) {
+        Surface(Modifier.fillMaxSize(), color = Bg) {
+            Column(Modifier.fillMaxSize()) {
+                // Header — status-bar safe, never under the clock/icons.
+                Row(
+                    Modifier.fillMaxWidth().statusBarsPadding()
+                        .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("GlassConnect", fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Phone ↔ your computers · LAN only · encrypted",
+                            fontSize = 12.sp, color = Muted, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    Box(Modifier.clip(RoundedCornerShape(50))
+                        .background(CardSelected)
+                        .border(1.dp, Accent.copy(alpha = 0.5f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)) {
+                        Text("v$version", fontSize = 12.sp, color = Accent,
+                            fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                // Pairing request banner — code must match on both devices.
-                state.pendingPairId?.let { pid ->
-                    val dev = state.devices.firstOrNull { it.id == pid }
-                    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF3B2F0B)),
-                        modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text("Pair with ${dev?.name ?: "device"}?", fontWeight = FontWeight.Bold)
-                            Text("Code: ${dev?.pairingCode ?: ""} — accept only if the same code " +
-                                "shows on that device. Paired devices can use the features you leave on.")
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { svc?.pairAccept(pid) }) { Text("Codes match — pair") }
-                                OutlinedButton(onClick = { svc?.pairReject(pid) }) { Text("Reject") }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
-                if (state.pendingScreenPeer != null && !state.sharingPhone) {
-                    ScreenConsentCard()
-                    Spacer(Modifier.height(10.dp))
-                }
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
                     when (tab) {
                         0 -> DevicesTab(state, store)
-                        1 -> ControlsTab(state, selected)
-                        2 -> ScreenTab(state, selected)
-                        3 -> MoreTab(state, selected)
+                        1 -> ControlsTab(state, selected) { tab = 0 }
+                        2 -> ScreenTab(state, selected) { tab = 0 }
+                        3 -> MoreTab(state, selected) { tab = 0 }
                         else -> SetupTab(state, store)
                     }
                 }
+                NavigationBar(containerColor = CardBg,
+                    modifier = Modifier.navigationBarsPadding()) {
+                    tabs.forEachIndexed { i, (label, glyph) ->
+                        NavigationBarItem(
+                            selected = tab == i, onClick = { tab = i },
+                            icon = { Text(glyph, fontSize = 18.sp, maxLines = 1) },
+                            label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                            alwaysShowLabel = true,
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = Accent, selectedTextColor = Accent,
+                                unselectedIconColor = Muted, unselectedTextColor = Muted,
+                                indicatorColor = CardSelected))
+                    }
+                }
+            }
+        }
+        // Prominent pairing dialog — code must match on both devices.
+        state.pendingPairId?.let { pid ->
+            val dev = state.devices.firstOrNull { it.id == pid }
+            AlertDialog(
+                onDismissRequest = { /* must choose accept or reject */ },
+                containerColor = CardBg,
+                title = { Text("Pair with ${dev?.name ?: "device"}?",
+                    fontWeight = FontWeight.Bold) },
+                text = {
+                    Column {
+                        Text("Check this code matches the one on ${dev?.name ?: "the other device"}:",
+                            color = Muted, fontSize = 14.sp)
+                        Spacer(Modifier.height(10.dp))
+                        Text(dev?.pairingCode?.toCharArray()?.joinToString(" ") ?: "",
+                            fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Amber,
+                            textAlign = TextAlign.Center, maxLines = 1,
+                            modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(10.dp))
+                        if (dev?.trust == "pubkey_changed") {
+                            Text("⚠ This device's key CHANGED since you trusted it. " +
+                                "Only accept if you reinstalled/reset it yourself.",
+                                color = Red, fontSize = 14.sp)
+                            Spacer(Modifier.height(6.dp))
+                        }
+                        Text("Paired devices can use the features you leave on in Setup.",
+                            color = Muted, fontSize = 13.sp)
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = { NetService.instance?.pairAccept(pid) },
+                        modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Codes match — pair")
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { NetService.instance?.pairReject(pid) },
+                        modifier = Modifier.heightIn(min = 48.dp)) { Text("Reject") }
+                })
+        }
+    }
+}
+
+// ------------------------------------------------------------------ shared UI
+@Composable
+fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg)) {
+        Column(Modifier.padding(14.dp)) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(8.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+fun StatusPill(dev: DeviceUi) {
+    val (dot, label) = when {
+        dev.trust == "pubkey_changed" && dev.connected -> Red to "Key changed"
+        dev.paired -> Green to "Paired"
+        dev.state == "awaiting_peer" -> Amber to "Waiting for accept"
+        dev.state == "awaiting_local" -> Amber to "Check code"
+        dev.state == "connecting" -> Amber to "Connecting"
+        dev.state == "rejected" -> Red to "Rejected"
+        dev.connected -> Amber to "Not paired"
+        dev.trusted -> Muted to "Trusted · offline"
+        else -> Muted to "Online · not paired"
+    }
+    Row(Modifier.clip(RoundedCornerShape(50)).background(Bg)
+        .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+        Spacer(Modifier.size(6.dp))
+        Text(label, fontSize = 12.sp, color = Ink, maxLines = 1)
+    }
+}
+
+/** Why actions are disabled, with a route back to Devices. True = paired. */
+@Composable
+fun PairedGate(selected: DeviceUi?, goDevices: () -> Unit): Boolean {
+    if (selected != null && selected.paired) return true
+    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = AmberCard)) {
+        Column(Modifier.padding(14.dp)) {
+            Text(when {
+                selected == null -> "No device selected"
+                selected.state == "awaiting_peer" ->
+                    "Pairing with ${selected.name} — code ${selected.pairingCode}"
+                selected.connected -> "${selected.name} isn't paired yet"
+                else -> "${selected.name} is offline"
+            }, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(when {
+                selected?.state == "awaiting_peer" ->
+                    "Accept on ${selected.name} only if the same 6-digit code shows there. " +
+                    "Controls unlock once pairing is accepted on both sides."
+                selected?.connected == true ->
+                    "Controls unlock once pairing is accepted on both sides " +
+                    "(matching 6-digit code)."
+                else -> "Connect and pair a device first. Pairing shows a 6-digit code " +
+                    "on both devices — accept only if they match."
+            }, fontSize = 13.sp, color = Ink)
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = goDevices, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Go to Devices")
+            }
+        }
+    }
+    return false
+}
+
+data class ActionItem(val label: String, val enabled: Boolean = true,
+                      val action: () -> Unit)
+
+/**
+ * Fixed 2-column action grid. Every cell gets equal weight and a minimum
+ * height, labels wrap to at most 2 lines — text can never squeeze into
+ * vertical single letters like the old 3-across chip row.
+ */
+@Composable
+fun ActionGrid(items: List<ActionItem>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items.chunked(2).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()) {
+                row.forEach { item ->
+                    OutlinedButton(onClick = item.action, enabled = item.enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp)) {
+                        Text(item.label, fontSize = 14.sp, textAlign = TextAlign.Center,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (row.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }
@@ -139,352 +336,472 @@ fun ScreenConsentCard() {
             AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
         }
     }
-    Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF3B2F0B)),
-        modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp)) {
-            Text("Share this phone's screen?", fontWeight = FontWeight.Bold)
-            Text("Your paired desktop asked to view/control this phone. Android will ask " +
-                "you to confirm. A notification shows while sharing; stop any time here.")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = AmberCard)) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Share this phone's screen?", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("Your paired desktop asked to view/control this phone. Android will " +
+                "ask you to confirm. A notification shows while sharing; stop any time.",
+                fontSize = 13.sp)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()) {
                 Button(onClick = {
                     val mgr = context.getSystemService(MediaProjectionManager::class.java)
                     launcher.launch(mgr.createScreenCaptureIntent())
-                }) { Text("Approve…") }
+                }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Approve…") }
                 OutlinedButton(onClick = {
                     AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
-                }) { Text("Ignore") }
+                }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Ignore") }
             }
         }
     }
 }
 
+// ------------------------------------------------------------------ Devices
 @Composable
 fun DevicesTab(state: UiState, store: Store) {
     val context = LocalContext.current
-    var directIp by remember { mutableStateOf("") }
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    var directIp by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(vertical = 8.dp)) {
+        if (state.pendingScreenPeer != null && !state.sharingPhone) ScreenConsentCard()
+        SectionCard(if (state.running) "Listening on Wi-Fi · port 1717" else "Service stopped") {
+            Text(if (state.running)
+                "Devices on the same Wi-Fi appear below. Nothing is sent to a device " +
+                "until pairing is accepted on both sides."
+                else "Start the service to discover and pair devices.",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(10.dp))
             if (state.running) {
                 OutlinedButton(onClick = {
                     NetService.instance?.stopEverything()
                     context.stopService(Intent(context, NetService::class.java))
-                }) { Text("Stop service") }
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("Stop service")
+                }
             } else {
-                Button(onClick = { NetService.start(context) }) { Text("Start service") }
-            }
-            Text(if (state.running) "Listening on Wi-Fi (port 1717)" else "Service stopped",
-                modifier = Modifier.padding(top = 10.dp), fontSize = 13.sp)
-        }
-        Spacer(Modifier.height(8.dp))
-        if (state.devices.isEmpty()) {
-            Text("No devices found yet. Open GlassConnect on your computer on the same " +
-                "Wi-Fi, or connect by IP below. Discovery can take a few seconds.")
-        }
-        state.devices.forEach { dev ->
-            Card(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (dev.id == state.selectedId) Color(0xFF1D3557)
-                                     else MaterialTheme.colorScheme.surface)) {
-                Column(Modifier.padding(12.dp)) {
-                    Text("${dev.name} (${dev.type})", fontWeight = FontWeight.Bold)
-                    Text(buildString {
-                        append(dev.addr)
-                        if (dev.connected) append(" · connected")
-                        if (dev.paired) append(" · paired")
-                        if (dev.trust == "pubkey_changed") append(" · ⚠ KEY CHANGED")
-                        if (dev.battery.isNotEmpty()) append(" · battery ${dev.battery}")
-                        if (dev.connectivity.isNotEmpty()) append(" · ${dev.connectivity}")
-                    }, fontSize = 13.sp)
-                    if (dev.capabilities.isNotEmpty())
-                        Text("features: ${dev.capabilities.joinToString(", ")}", fontSize = 12.sp)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
-                            AppState.update { it.copy(selectedId = dev.id) }
-                        }) { Text("Select") }
-                        if (!dev.connected) {
-                            Button(onClick = { NetService.instance?.connect(dev.addr) }) {
-                                Text(if (dev.paired) "Connect" else "Connect & pair")
-                            }
-                        } else {
-                            OutlinedButton(onClick = { NetService.instance?.disconnect(dev.id) }) {
-                                Text("Disconnect")
-                            }
-                        }
-                        if (dev.paired || store.trusted().containsKey(dev.id)) {
-                            OutlinedButton(onClick = { NetService.instance?.unpair(dev.id) }) {
-                                Text("Unpair")
-                            }
-                        }
-                    }
-                    if (dev.connected && !dev.paired) {
-                        Text("Pairing code: ${dev.pairingCode} — accept on the other device " +
-                            "only if it matches.", fontSize = 13.sp)
-                    }
+                Button(onClick = { NetService.start(context) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("Start service")
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        Text("Direct IP (if discovery is blocked)", fontWeight = FontWeight.Bold)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(directIp, { directIp = it }, label = { Text("192.168.1.10:1717") },
-                modifier = Modifier.weight(1f), singleLine = true)
-            Button(onClick = { if (directIp.isNotBlank()) NetService.instance?.connect(directIp) },
-                modifier = Modifier.padding(top = 8.dp)) { Text("Connect") }
+        if (state.devices.isEmpty()) {
+            SectionCard("No devices found yet") {
+                Text("Open GlassConnect on your computer on the same Wi-Fi — " +
+                    "discovery can take a few seconds — or connect by IP below.",
+                    fontSize = 13.sp, color = Muted)
+            }
         }
-        Spacer(Modifier.height(12.dp))
-        Text("Log", fontWeight = FontWeight.Bold)
-        state.log.take(30).forEach { Text(it, fontSize = 12.sp, color = Color(0xFF9FB3C8)) }
+        state.devices.forEach { dev ->
+            Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor =
+                    if (dev.id == state.selectedId) CardSelected else CardBg)) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text(dev.name, fontWeight = FontWeight.Bold, fontSize = 17.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${dev.type} · ${dev.addr}", fontSize = 12.sp, color = Muted,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Spacer(Modifier.size(8.dp))
+                        StatusPill(dev)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(dev.statusLabel, fontSize = 13.sp,
+                        color = if (dev.paired) Green else Amber)
+                    if (dev.paired && (dev.battery.isNotEmpty() || dev.connectivity.isNotEmpty())) {
+                        Text(listOfNotNull(
+                            dev.battery.takeIf { it.isNotEmpty() }?.let { "Battery $it" },
+                            dev.connectivity.takeIf { it.isNotEmpty() },
+                        ).joinToString(" · "), fontSize = 13.sp, color = Muted)
+                    }
+                    if (dev.connected && !dev.paired && dev.pairingCode.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("Pairing code  ${dev.pairingCode}", fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold, color = Amber, maxLines = 1)
+                        Text(if (dev.state == "awaiting_peer")
+                            "Accept on ${dev.name} only if it shows the same code."
+                            else "Accept here only if ${dev.name} shows the same code.",
+                            fontSize = 12.sp, color = Muted)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    ActionGrid(listOfNotNull(
+                        if (!dev.connected) ActionItem(
+                            if (dev.trusted) "Connect" else "Connect & pair") {
+                            AppState.update { it.copy(selectedId = dev.id) }
+                            NetService.instance?.connect(dev.addr)
+                        } else ActionItem("Disconnect") {
+                            NetService.instance?.disconnect(dev.id)
+                        },
+                        if (dev.id != state.selectedId) ActionItem("Select") {
+                            AppState.update { it.copy(selectedId = dev.id) }
+                        } else null,
+                        if (dev.trusted) ActionItem("Unpair") {
+                            NetService.instance?.unpair(dev.id)
+                        } else null,
+                    ))
+                }
+            }
+        }
+        SectionCard("Direct IP (if discovery is blocked)") {
+            OutlinedTextField(directIp, { directIp = it },
+                label = { Text("192.168.1.10:1717") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { if (directIp.isNotBlank()) NetService.instance?.connect(directIp) },
+                enabled = directIp.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Connect") }
+        }
+        if (state.log.isNotEmpty()) {
+            SectionCard("Log") {
+                state.log.take(20).forEach {
+                    Text(it, fontSize = 12.sp, color = Muted,
+                        fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
     }
 }
 
+// ------------------------------------------------------------------ Controls
 @Composable
-fun NeedPeer(selected: DeviceUi?): Boolean {
-    if (selected == null || !selected.connected || !selected.paired) {
-        Text("Connect and pair a device first (Devices tab). " +
-            "Pairing shows a 6-digit code on both devices — accept only if they match.")
-        return true
-    }
-    return false
-}
-
-@Composable
-fun ControlsTab(state: UiState, selected: DeviceUi?) {
+fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
     val svc = NetService.instance
-    var shareText by remember { mutableStateOf("") }
-    var shareUrl by remember { mutableStateOf("") }
-    var typeText by remember { mutableStateOf("") }
+    var shareText by rememberSaveable { mutableStateOf("") }
+    var shareUrl by rememberSaveable { mutableStateOf("") }
+    var typeText by rememberSaveable { mutableStateOf("") }
+    val peer = selected?.id ?: ""
+    val enabled = selected?.paired == true
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()) { uri ->
         if (uri != null && selected != null) svc?.sendFile(selected.id, uri)
     }
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        if (NeedPeer(selected)) return@Column
-        val peer = selected!!.id
-        Text(selected.name, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        if (state.media.isNotEmpty()) Text("Media: ${state.media}", fontSize = 13.sp)
-        Spacer(Modifier.height(8.dp))
-        FlowButtons(listOf(
-            "Ping" to { svc?.send(peer, msg("ping", "msg" to "hello from phone")) },
-            "Find desktop" to { svc?.send(peer, msg("find_phone", "ring" to true)) },
-            "Stop ringing" to { svc?.send(peer, msg("find_phone", "ring" to false)) },
-            "Lock desktop" to { svc?.send(peer, msg("lock")) },
-            "Send clipboard" to {
-                val t = svc?.clipboardText()
-                if (t.isNullOrEmpty()) AppState.log("clipboard is empty")
-                else svc?.send(peer, msg("clipboard", "text" to t))
-            },
-            "Send file…" to { filePicker.launch("*/*") },
-            "Stop phone ringing" to { svc?.stopRinging() },
-        ))
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(shareText, { shareText = it }, label = { Text("Share text") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Button(onClick = { svc?.send(peer, msg("share_text", "text" to shareText)) }) { Text("Send text") }
-        OutlinedTextField(shareUrl, { shareUrl = it }, label = { Text("Share URL (opens on desktop)") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Button(onClick = { svc?.send(peer, msg("share_url", "url" to shareUrl)) }) { Text("Send URL") }
-        Spacer(Modifier.height(10.dp))
-        Text("Desktop media", fontWeight = FontWeight.Bold)
-        FlowButtons(listOf(
-            "⏮ Prev" to { svc?.send(peer, msg("media_control", "action" to "prev", "value" to 0)) },
-            "⏯ Play/Pause" to { svc?.send(peer, msg("media_control", "action" to "play_pause", "value" to 0)) },
-            "⏭ Next" to { svc?.send(peer, msg("media_control", "action" to "next", "value" to 0)) },
-            "Vol −" to { svc?.send(peer, msg("media_control", "action" to "volume_down", "value" to 0)) },
-            "Vol +" to { svc?.send(peer, msg("media_control", "action" to "volume_up", "value" to 0)) },
-        ))
-        Spacer(Modifier.height(10.dp))
-        Text("Mousepad (drag to move desktop pointer, tap to click)", fontWeight = FontWeight.Bold)
-        Box(Modifier.fillMaxWidth().height(170.dp).background(Color(0xFF1E293B))
-            .pointerInput(peer) {
-                detectDragGestures { change, drag ->
-                    change.consume()
-                    svc?.send(peer, msg("remote_input", "kind" to "mouse_move",
-                        "x" to 0.0, "y" to 0.0, "dx" to drag.x * 2.0, "dy" to drag.y * 2.0,
-                        "button" to "", "key" to "", "text" to ""))
-                }
-            }
-            .pointerInput(peer) {
-                detectTapGestures {
-                    svc?.send(peer, msg("remote_input", "kind" to "mouse_click",
-                        "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
-                        "button" to "left", "key" to "", "text" to ""))
-                }
-            })
-        OutlinedTextField(typeText, { typeText = it }, label = { Text("Type on desktop") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        FlowButtons(listOf(
-            "Type" to { svc?.send(peer, msg("remote_input", "kind" to "text",
-                "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
-                "button" to "", "key" to "", "text" to typeText)) },
-            "Enter" to { svc?.send(peer, msg("remote_input", "kind" to "key",
-                "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
-                "button" to "", "key" to "enter", "text" to "")) },
-            "Backspace" to { svc?.send(peer, msg("remote_input", "kind" to "key",
-                "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
-                "button" to "", "key" to "backspace", "text" to "")) },
-        ))
-        Spacer(Modifier.height(10.dp))
-        Text("Presentation remote", fontWeight = FontWeight.Bold)
-        FlowButtons(listOf("Start", "Prev", "Next", "Blank", "Stop").map { label ->
-            label to { svc?.send(peer, msg("presentation", "action" to label.lowercase())) }
-        })
-        if (selected.commandNames.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text("Run on desktop (its allowlist)", fontWeight = FontWeight.Bold)
-            FlowButtons(selected.commandNames.map { name ->
-                name to { svc?.send(peer, msg("run_command", "name" to name)) }
-            })
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(vertical = 8.dp)) {
+        if (state.pendingScreenPeer != null && !state.sharingPhone) ScreenConsentCard()
+        val paired = PairedGate(selected, goDevices)
+        SectionCard(selected?.let { "Controls — ${it.name}" } ?: "Controls") {
+            if (state.media.isNotEmpty() && paired)
+                Text("Media: ${state.media}", fontSize = 13.sp, color = Muted)
+            ActionGrid(listOf(
+                ActionItem("Ping", enabled) {
+                    svc?.send(peer, msg("ping", "msg" to "hello from phone")) },
+                ActionItem("Find desktop", enabled) {
+                    svc?.send(peer, msg("find_phone", "ring" to true)) },
+                ActionItem("Stop ringing", enabled) {
+                    svc?.send(peer, msg("find_phone", "ring" to false)) },
+                ActionItem("Lock desktop", enabled) { svc?.send(peer, msg("lock")) },
+                ActionItem("Send clipboard", enabled) {
+                    val t = svc?.clipboardText()
+                    if (t.isNullOrEmpty()) AppState.log("clipboard is empty")
+                    else svc?.send(peer, msg("clipboard", "text" to t))
+                },
+                ActionItem("Send file…", enabled) { filePicker.launch("*/*") },
+                ActionItem("Stop phone ringing") { svc?.stopRinging() },
+            ))
         }
-        if (state.notifications.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text("Notifications from desktop", fontWeight = FontWeight.Bold)
-            state.notifications.forEach { n ->
-                Text("${n.app} — ${n.title}: ${n.text}", fontSize = 13.sp)
-            }
+        SectionCard("Share to desktop") {
+            OutlinedTextField(shareText, { shareText = it }, label = { Text("Share text") },
+                enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { svc?.send(peer, msg("share_text", "text" to shareText)) },
+                enabled = enabled && shareText.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Send text") }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(shareUrl, { shareUrl = it },
+                label = { Text("Share URL (opens on desktop)") },
+                enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { svc?.send(peer, msg("share_url", "url" to shareUrl)) },
+                enabled = enabled && shareUrl.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Send URL") }
         }
-    }
-}
-
-@Composable
-fun FlowButtons(items: List<Pair<String, () -> Unit>>) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items.chunked(3).forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                row.forEach { (label, action) ->
-                    OutlinedButton(onClick = action) { Text(label, fontSize = 12.sp) }
-                }
-            }
+        SectionCard("Desktop media") {
+            ActionGrid(listOf(
+                ActionItem("⏮ Prev", enabled) { svc?.send(peer, msg("media_control",
+                    "action" to "prev", "value" to 0)) },
+                ActionItem("⏯ Play / Pause", enabled) { svc?.send(peer, msg("media_control",
+                    "action" to "play_pause", "value" to 0)) },
+                ActionItem("⏭ Next", enabled) { svc?.send(peer, msg("media_control",
+                    "action" to "next", "value" to 0)) },
+                ActionItem("Volume −", enabled) { svc?.send(peer, msg("media_control",
+                    "action" to "volume_down", "value" to 0)) },
+                ActionItem("Volume +", enabled) { svc?.send(peer, msg("media_control",
+                    "action" to "volume_up", "value" to 0)) },
+            ))
         }
-    }
-}
-
-@Composable
-fun ScreenTab(state: UiState, selected: DeviceUi?) {
-    val svc = NetService.instance
-    var typeText by remember { mutableStateOf("") }
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        if (NeedPeer(selected)) return@Column
-        val peer = selected!!.id
-        Text("Desktop screen on this phone", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text("Tap/drag the picture to control the desktop. The desktop must allow " +
-            "screen sharing in its Settings.", fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!state.viewingDesktop) {
-                Button(onClick = { svc?.viewDesktop(peer, true) }) { Text("View desktop screen") }
-            } else {
-                OutlinedButton(onClick = { svc?.viewDesktop(peer, false) }) { Text("Stop viewing") }
-            }
-        }
-        if (state.screenStatus.isNotEmpty()) Text(state.screenStatus, fontSize = 13.sp)
-        state.screenBitmap?.let { bmp ->
-            var dragStart by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
-            Image(bmp.asImageBitmap(), contentDescription = "Desktop screen",
-                modifier = Modifier.fillMaxWidth()
-                    .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat())
+        SectionCard("Mousepad") {
+            Text(if (enabled) "Drag to move the desktop pointer, tap to click."
+                 else "Pair a device to use the mousepad.",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().height(180.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF1E293B))
+                .alpha(if (enabled) 1f else 0.4f)
+                .then(if (!enabled) Modifier else Modifier
                     .pointerInput(peer) {
-                        detectTapGestures { offset ->
-                            svc?.send(peer, msg("screen_input", "kind" to "tap",
-                                "x" to (offset.x / size.width).toDouble(),
-                                "y" to (offset.y / size.height).toDouble(),
-                                "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
+                        detectDragGestures { change, drag ->
+                            change.consume()
+                            svc?.send(peer, msg("remote_input", "kind" to "mouse_move",
+                                "x" to 0.0, "y" to 0.0, "dx" to drag.x * 2.0,
+                                "dy" to drag.y * 2.0, "button" to "", "key" to "", "text" to ""))
                         }
                     }
                     .pointerInput(peer) {
-                        detectDragGestures(
-                            onDragStart = { dragStart = it },
-                            onDragEnd = {
-                                // swipe sent as tap-drag on desktop side (mouse move)
-                                dragStart = null
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                svc?.send(peer, msg("screen_input", "kind" to "swipe",
-                                    "x" to (change.position.x / size.width).toDouble(),
-                                    "y" to (change.position.y / size.height).toDouble(),
-                                    "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
-                            })
-                    })
-            Text("frame #${state.screenSeq}", fontSize = 12.sp)
+                        detectTapGestures {
+                            svc?.send(peer, msg("remote_input", "kind" to "mouse_click",
+                                "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
+                                "button" to "left", "key" to "", "text" to ""))
+                        }
+                    }))
+            Spacer(Modifier.height(10.dp))
             OutlinedTextField(typeText, { typeText = it }, label = { Text("Type on desktop") },
-                modifier = Modifier.fillMaxWidth(), singleLine = true)
-            FlowButtons(listOf(
-                "Type" to { svc?.send(peer, msg("screen_input", "kind" to "text",
-                    "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0, "text" to typeText, "key" to "")) },
-                "Enter" to { svc?.send(peer, msg("screen_input", "kind" to "key",
-                    "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to "enter")) },
-                "Esc" to { svc?.send(peer, msg("screen_input", "kind" to "back",
-                    "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to "")) },
+                enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            ActionGrid(listOf(
+                ActionItem("Type", enabled && typeText.isNotEmpty()) {
+                    svc?.send(peer, msg("remote_input", "kind" to "text",
+                        "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
+                        "button" to "", "key" to "", "text" to typeText)) },
+                ActionItem("Enter", enabled) {
+                    svc?.send(peer, msg("remote_input", "kind" to "key",
+                        "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
+                        "button" to "", "key" to "enter", "text" to "")) },
+                ActionItem("Backspace", enabled) {
+                    svc?.send(peer, msg("remote_input", "kind" to "key",
+                        "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
+                        "button" to "", "key" to "backspace", "text" to "")) },
             ))
         }
-        Spacer(Modifier.height(16.dp))
-        Text("This phone's screen on desktop", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text("Start from the desktop's “View phone screen” button, then approve here " +
-            "and in Android's system dialog. Control from desktop needs the " +
-            "remote-control accessibility service (Setup tab).", fontSize = 13.sp)
-        if (state.sharingPhone) {
-            Text("● Sharing now — the desktop can see this screen.", color = Color(0xFFFCA5A5))
-            Button(onClick = { svc?.stopPhoneShare() }) { Text("Stop sharing") }
-        } else if (state.pendingScreenPeer == null) {
-            Text("Not sharing.", fontSize = 13.sp)
+        SectionCard("Presentation remote") {
+            ActionGrid(listOf("Start", "Prev", "Next", "Blank", "Stop").map { label ->
+                ActionItem(label, enabled) {
+                    svc?.send(peer, msg("presentation", "action" to label.lowercase())) }
+            })
         }
-    }
-}
-
-@Composable
-fun MoreTab(state: UiState, selected: DeviceUi?) {
-    val svc = NetService.instance
-    var smsAddress by remember { mutableStateOf("") }
-    var smsBody by remember { mutableStateOf("") }
-    var path by remember { mutableStateOf(state.remotePath) }
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        if (NeedPeer(selected)) return@Column
-        val peer = selected!!.id
-        Text("Desktop files", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text("Browses only the folder shared on the desktop. Downloads land in " +
-            "Downloads/GlassConnect.", fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(path, { path = it }, label = { Text("Path (blank = shared root)") },
-                modifier = Modifier.weight(1f), singleLine = true)
-            Button(onClick = { svc?.send(peer, msg("files_list_request", "path" to path)) },
-                modifier = Modifier.padding(top = 8.dp)) { Text("List") }
+        if (paired && selected != null && selected.commandNames.isNotEmpty()) {
+            SectionCard("Run on desktop (its allowlist)") {
+                ActionGrid(selected.commandNames.map { name ->
+                    ActionItem(name, enabled) {
+                        svc?.send(peer, msg("run_command", "name" to name)) }
+                })
+            }
         }
-        if (state.remotePath.isNotEmpty() && state.remotePath != "/") {
-            OutlinedButton(onClick = {
-                val parent = state.remotePath.trimEnd('/').substringBeforeLast('/', "")
-                path = parent
-                svc?.send(peer, msg("files_list_request", "path" to parent))
-            }) { Text("⬆ Up") }
-        }
-        state.remoteEntries.forEach { e ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("${if (e.isDir) "📁" else "📄"} ${e.name}" +
-                    if (!e.isDir) " (${e.size} B)" else "", fontSize = 13.sp,
-                    modifier = Modifier.weight(1f))
-                if (e.isDir) OutlinedButton(onClick = {
-                    val full = joinPath(state.remotePath, e.name); path = full
-                    svc?.send(peer, msg("files_list_request", "path" to full))
-                }) { Text("Open") }
-                else OutlinedButton(onClick = {
-                    svc?.send(peer, msg("files_download", "path" to joinPath(state.remotePath, e.name)))
-                }) { Text("Download") }
+        if (state.notifications.isNotEmpty()) {
+            SectionCard("Notifications from desktop") {
+                state.notifications.forEach { n ->
+                    Text("${n.app} — ${n.title}: ${n.text}", fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 2.dp))
+                }
             }
         }
         Spacer(Modifier.height(16.dp))
-        Text("SMS (this phone)", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text("Desktop can read/send SMS through this phone only if you grant SMS " +
-            "permissions in Setup and leave the SMS toggle on.", fontSize = 13.sp)
-        OutlinedTextField(smsAddress, { smsAddress = it }, label = { Text("To (number)") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(smsBody, { smsBody = it }, label = { Text("Message") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Button(onClick = { svc?.sendSms(smsAddress, smsBody) }) { Text("Send SMS from this phone") }
-        state.sms.take(20).forEach { Text("${it.address} — ${it.body}", fontSize = 13.sp) }
+    }
+}
+
+// ------------------------------------------------------------------ Screen
+@Composable
+fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
+    val svc = NetService.instance
+    var typeText by rememberSaveable { mutableStateOf("") }
+    val peer = selected?.id ?: ""
+    val enabled = selected?.paired == true
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(vertical = 8.dp)) {
+        if (state.pendingScreenPeer != null && !state.sharingPhone) ScreenConsentCard()
+        PairedGate(selected, goDevices)
+        SectionCard("Desktop screen on this phone") {
+            Text("Tap/drag the picture to control the desktop. The desktop must " +
+                "allow screen sharing in its Settings.", fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(10.dp))
+            if (!state.viewingDesktop) {
+                Button(onClick = { svc?.viewDesktop(peer, true) }, enabled = enabled,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("View desktop screen")
+                }
+            } else {
+                OutlinedButton(onClick = { svc?.viewDesktop(peer, false) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("Stop viewing")
+                }
+            }
+            if (state.screenStatus.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(state.screenStatus, fontSize = 13.sp)
+            }
+            val bmp = state.screenBitmap
+            if (bmp == null) {
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth().height(180.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(Color(0xFF1E293B)),
+                    contentAlignment = Alignment.Center) {
+                    Text(if (enabled) "No desktop picture yet" else "Pair a device first",
+                        color = Muted, fontSize = 13.sp)
+                }
+            } else {
+                Spacer(Modifier.height(10.dp))
+                Image(bmp.asImageBitmap(), contentDescription = "Desktop screen",
+                    modifier = Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat())
+                        .pointerInput(peer) {
+                            detectTapGestures { offset ->
+                                svc?.send(peer, msg("screen_input", "kind" to "tap",
+                                    "x" to (offset.x / size.width).toDouble(),
+                                    "y" to (offset.y / size.height).toDouble(),
+                                    "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
+                            }
+                        }
+                        .pointerInput(peer) {
+                            detectDragGestures(
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    svc?.send(peer, msg("screen_input", "kind" to "swipe",
+                                        "x" to (change.position.x / size.width).toDouble(),
+                                        "y" to (change.position.y / size.height).toDouble(),
+                                        "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
+                                })
+                        })
+                Text("frame #${state.screenSeq}", fontSize = 12.sp, color = Muted)
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(typeText, { typeText = it },
+                    label = { Text("Type on desktop") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(8.dp))
+                ActionGrid(listOf(
+                    ActionItem("Type", enabled && typeText.isNotEmpty()) {
+                        svc?.send(peer, msg("screen_input", "kind" to "text",
+                            "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
+                            "text" to typeText, "key" to "")) },
+                    ActionItem("Enter", enabled) {
+                        svc?.send(peer, msg("screen_input", "kind" to "key",
+                            "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
+                            "text" to "", "key" to "enter")) },
+                    ActionItem("Esc", enabled) {
+                        svc?.send(peer, msg("screen_input", "kind" to "back",
+                            "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
+                            "text" to "", "key" to "")) },
+                ))
+            }
+        }
+        SectionCard("This phone's screen on desktop") {
+            Text("Start from the desktop's “View phone screen” button, then approve " +
+                "here and in Android's system dialog. Control from desktop needs the " +
+                "remote-control accessibility service (Setup tab).",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            if (state.sharingPhone) {
+                Text("● Sharing now — the desktop can see this screen.", color = Red)
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { svc?.stopPhoneShare() },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    Text("Stop sharing")
+                }
+            } else if (state.pendingScreenPeer == null) {
+                Text("Not sharing.", fontSize = 13.sp, color = Muted)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+// ------------------------------------------------------------------ More
+@Composable
+fun MoreTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
+    val svc = NetService.instance
+    var smsAddress by rememberSaveable { mutableStateOf("") }
+    var smsBody by rememberSaveable { mutableStateOf("") }
+    var path by rememberSaveable { mutableStateOf("") }
+    val peer = selected?.id ?: ""
+    val enabled = selected?.paired == true
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(vertical = 8.dp)) {
+        PairedGate(selected, goDevices)
+        SectionCard("Desktop files") {
+            Text("Browses only the folder shared on the desktop. Downloads land " +
+                "in Downloads/GlassConnect.", fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(path, { path = it },
+                label = { Text("Path (blank = shared root)") }, enabled = enabled,
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            ActionGrid(listOf(
+                ActionItem("List files", enabled) {
+                    svc?.send(peer, msg("files_list_request", "path" to path)) },
+                ActionItem("⬆ Up", enabled && state.remotePath.isNotEmpty() &&
+                    state.remotePath != "/") {
+                    val parent = state.remotePath.trimEnd('/').substringBeforeLast('/', "")
+                    path = parent
+                    svc?.send(peer, msg("files_list_request", "path" to parent)) },
+            ))
+            if (enabled && state.remoteEntries.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("No listing yet — tap List files.", fontSize = 13.sp, color = Muted)
+            }
+            state.remoteEntries.forEach { e ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("${if (e.isDir) "📁" else "📄"} ${e.name}" +
+                        if (!e.isDir) " (${e.size} B)" else "",
+                        fontSize = 13.sp, modifier = Modifier.weight(1f),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.size(8.dp))
+                    if (e.isDir) OutlinedButton(onClick = {
+                        val full = joinPath(state.remotePath, e.name); path = full
+                        svc?.send(peer, msg("files_list_request", "path" to full))
+                    }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text("Open")
+                    } else OutlinedButton(onClick = {
+                        svc?.send(peer, msg("files_download",
+                            "path" to joinPath(state.remotePath, e.name)))
+                    }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text("Download")
+                    }
+                }
+            }
+        }
+        SectionCard("SMS (this phone)") {
+            Text("Desktop can read/send SMS through this phone only if you grant " +
+                "SMS permissions in Setup and leave the SMS toggle on.",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(smsAddress, { smsAddress = it },
+                label = { Text("To (number)") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(smsBody, { smsBody = it }, label = { Text("Message") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = { svc?.sendSms(smsAddress, smsBody) },
+                enabled = smsAddress.isNotBlank() && smsBody.isNotBlank(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Send SMS from this phone")
+            }
+            if (state.sms.isEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("No SMS shown yet.", fontSize = 13.sp, color = Muted)
+            }
+            state.sms.take(20).forEach {
+                Text("${it.address} — ${it.body}", fontSize = 13.sp,
+                    modifier = Modifier.padding(vertical = 2.dp))
+            }
+        }
+        Spacer(Modifier.height(16.dp))
     }
 }
 fun joinPath(base: String, name: String): String =
     if (base.isEmpty() || base.endsWith("/")) base + name else "$base/$name"
 
+// ------------------------------------------------------------------ Setup
 @Composable
 fun SetupTab(state: UiState, store: Store) {
     val context = LocalContext.current
@@ -505,98 +822,130 @@ fun SetupTab(state: UiState, store: Store) {
             AppState.log("shared folder set: ${store.sharedFolderName}")
         }
     }
-    Column(Modifier.verticalScroll(rememberScrollState())) {
-        Text("Permissions — each is optional and only for its feature",
-            fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text("GlassConnect only talks to devices you paired (matching 6-digit code) " +
-            "on your local network. No cloud, no account, no ads. Revoke any of " +
-            "these any time in Android Settings; unpairing revokes a device.",
-            fontSize = 13.sp)
-        Spacer(Modifier.height(8.dp))
-        key(refresh) {
-            PermRow("Notifications (ping/pairing alerts)",
-                if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.POST_NOTIFICATIONS) else true) {
-                if (Build.VERSION.SDK_INT >= 33)
-                    permLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+        .padding(vertical = 8.dp)) {
+        SectionCard("Permissions — each optional, only for its feature") {
+            Text("GlassConnect only talks to devices you paired (matching 6-digit " +
+                "code) on your local network. No cloud, no account, no ads. Revoke " +
+                "any of these any time in Android Settings; unpairing revokes a device.",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(8.dp))
+            key(refresh) {
+                PermRow("Notifications (ping/pairing alerts)",
+                    if (Build.VERSION.SDK_INT >= 33) granted(Manifest.permission.POST_NOTIFICATIONS) else true) {
+                    if (Build.VERSION.SDK_INT >= 33)
+                        permLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                }
+                PermRow("Notification sync (forward phone notifications)",
+                    GlassNotificationListener.instance != null) {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }
+                PermRow("Remote control accessibility (desktop taps/types/locks)",
+                    GlassAccessibilityService.instance != null) {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                }
+                PermRow("Read SMS (desktop SMS list)", granted(Manifest.permission.READ_SMS)) {
+                    permLauncher.launch(arrayOf(Manifest.permission.READ_SMS,
+                        Manifest.permission.RECEIVE_SMS))
+                }
+                PermRow("Send SMS (desktop sends via phone)",
+                    granted(Manifest.permission.SEND_SMS)) {
+                    permLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
+                }
+                PermRow("Phone state (call notifications)",
+                    granted(Manifest.permission.READ_PHONE_STATE)) {
+                    permLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
+                }
             }
-            PermRow("Notification sync (forward phone notifications to desktop)",
-                GlassNotificationListener.instance != null) {
-                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            }
-            PermRow("Remote control accessibility (desktop taps/types/locks phone)",
-                GlassAccessibilityService.instance != null) {
-                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-            PermRow("Read SMS (desktop SMS list)",
-                granted(Manifest.permission.READ_SMS)) {
-                permLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
-            }
-            PermRow("Send SMS (desktop sends via phone)",
-                granted(Manifest.permission.SEND_SMS)) {
-                permLauncher.launch(arrayOf(Manifest.permission.SEND_SMS))
-            }
-            PermRow("Phone state (call notifications)",
-                granted(Manifest.permission.READ_PHONE_STATE)) {
-                permLauncher.launch(arrayOf(Manifest.permission.READ_PHONE_STATE))
+            Spacer(Modifier.height(6.dp))
+            Text("Screen sharing asks in Android's own dialog each time a paired " +
+                "desktop requests it — there is no always-on screen access.",
+                fontSize = 13.sp, color = Muted)
+        }
+        SectionCard("Feature toggles (incoming from paired devices)") {
+            Store.FEATURES.forEach { (keyName, label) ->
+                var on by remember(keyName, refresh) { mutableStateOf(store.toggle(keyName)) }
+                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Spacer(Modifier.size(8.dp))
+                    Switch(checked = on, onCheckedChange = {
+                        on = it; store.setToggle(keyName, it)
+                        NetService.instance?.announceAll()
+                    })
+                }
             }
         }
-        Text("Screen sharing asks in Android's own dialog each time a paired " +
-            "desktop requests it — there is no always-on screen access.",
-            fontSize = 13.sp)
-        Spacer(Modifier.height(14.dp))
-        Text("Feature toggles (incoming from paired devices)",
-            fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Store.FEATURES.forEach { (keyName, label) ->
-            var on by remember(keyName, refresh) { mutableStateOf(store.toggle(keyName)) }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(top = 12.dp))
-                Switch(checked = on, onCheckedChange = {
-                    on = it; store.setToggle(keyName, it); NetService.instance?.announceAll()
+        SectionCard("Shared folder") {
+            Text(if (store.sharedFolderUri.isEmpty())
+                "None chosen — file browsing serves nothing. Desktop can browse/" +
+                "download only the folder you pick."
+                else "Sharing: ${store.sharedFolderName}",
+                fontSize = 13.sp, color = Muted)
+            Spacer(Modifier.height(10.dp))
+            ActionGrid(listOfNotNull(
+                ActionItem("Choose folder…") { folderPicker.launch(null) },
+                if (store.sharedFolderUri.isNotEmpty()) ActionItem("Stop sharing") {
+                    store.sharedFolderUri = ""; store.sharedFolderName = ""; refresh++
+                } else null,
+            ))
+        }
+        SectionCard("Allowlisted actions") {
+            AllowlistEditor(store) { refresh++ }
+        }
+        SectionCard("This phone") {
+            var deviceName by remember { mutableStateOf(store.deviceName) }
+            OutlinedTextField(deviceName, { deviceName = it },
+                label = { Text("This phone's name") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = {
+                store.deviceName = deviceName.ifBlank { store.deviceName }
+                AppState.log("name saved — restart service to re-announce")
+            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Save name") }
+            Spacer(Modifier.height(8.dp))
+            var autostart by remember { mutableStateOf(store.autostart) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Start on boot", modifier = Modifier.weight(1f))
+                Switch(checked = autostart, onCheckedChange = {
+                    autostart = it; store.autostart = it
                 })
             }
         }
-        Spacer(Modifier.height(14.dp))
-        Text("Shared folder (desktop can browse/download only this)",
-            fontWeight = FontWeight.Bold, fontSize = 17.sp)
-        Text(if (store.sharedFolderUri.isEmpty()) "None chosen — file browsing serves nothing."
-             else "Sharing: ${store.sharedFolderName}", fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { folderPicker.launch(null) }) { Text("Choose folder…") }
-            if (store.sharedFolderUri.isNotEmpty()) OutlinedButton(onClick = {
-                store.sharedFolderUri = ""; store.sharedFolderName = ""; refresh++
-            }) { Text("Stop sharing") }
+        SectionCard("Diagnostics") {
+            val version = remember {
+                try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+                catch (_: Exception) { null } ?: "0.2.2"
+            }
+            Text("GlassConnect v$version · id ${store.deviceId.take(8)}… · " +
+                "trusted ${store.trusted().size} · " +
+                "paired ${state.devices.count { it.paired }} · " +
+                "connected ${state.devices.count { it.connected }}",
+                fontSize = 12.sp, color = Muted)
+            Spacer(Modifier.height(6.dp))
+            if (state.log.isEmpty()) Text("No log entries yet.", fontSize = 12.sp, color = Muted)
+            state.log.take(15).forEach {
+                Text(it, fontSize = 12.sp, color = Muted, fontFamily = FontFamily.Monospace)
+            }
         }
-        Spacer(Modifier.height(14.dp))
-        AllowlistEditor(store) { refresh++ }
-        Spacer(Modifier.height(14.dp))
-        var deviceName by remember { mutableStateOf(store.deviceName) }
-        OutlinedTextField(deviceName, { deviceName = it }, label = { Text("This phone's name") },
-            modifier = Modifier.fillMaxWidth(), singleLine = true)
-        Button(onClick = {
-            store.deviceName = deviceName.ifBlank { store.deviceName }
-            AppState.log("name saved — restart service to re-announce")
-        }) { Text("Save name") }
-        var autostart by remember { mutableStateOf(store.autostart) }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text("Start on boot", modifier = Modifier.padding(top = 12.dp))
-            Switch(checked = autostart, onCheckedChange = { autostart = it; store.autostart = it })
-        }
-        Spacer(Modifier.height(10.dp))
-        Text("Diagnostics", fontWeight = FontWeight.Bold)
-        Text("GlassConnect 0.2.0 · id ${store.deviceId.take(8)}… · " +
-            "trusted ${store.trusted().size} · connected ${state.devices.count { it.connected }}",
-            fontSize = 12.sp)
-        state.log.take(15).forEach { Text(it, fontSize = 12.sp, color = Color(0xFF9FB3C8)) }
+        Spacer(Modifier.height(16.dp))
     }
 }
 
 @Composable
 fun PermRow(label: String, granted: Boolean, onRequest: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        horizontalArrangement = Arrangement.SpaceBetween) {
-        Text("${if (granted) "✓" else "○"} $label", fontSize = 13.sp,
-            modifier = Modifier.weight(1f).padding(top = 10.dp))
-        if (!granted) OutlinedButton(onClick = onRequest) { Text("Grant…") }
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(if (granted) "✓" else "○", color = if (granted) Green else Muted,
+            fontSize = 16.sp)
+        Spacer(Modifier.size(8.dp))
+        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        if (!granted) {
+            Spacer(Modifier.size(8.dp))
+            OutlinedButton(onClick = onRequest, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text("Grant…", maxLines = 1)
+            }
+        }
     }
 }
 
@@ -606,43 +955,51 @@ fun AllowlistEditor(store: Store, onChanged: () -> Unit) {
     var action by remember { mutableStateOf("ring") }
     val actions = listOf("ring", "stop_ring", "lock", "flashlight_on", "flashlight_off",
         "media_play_pause", "volume_up", "volume_down", "open_glassconnect")
-    Text("Allowlisted actions (the ONLY things a paired desktop can run here)",
-        fontWeight = FontWeight.Bold, fontSize = 17.sp)
-    Text("Built-in actions only — no shell commands. Or action launch:<package> " +
-        "to open an app.", fontSize = 13.sp)
+    Text("The ONLY things a paired desktop can run here. Built-in actions only — " +
+        "no shell commands. Or action launch:<package> to open an app.",
+        fontSize = 13.sp, color = Muted)
+    Spacer(Modifier.height(8.dp))
+    if (store.commands().isEmpty())
+        Text("No allowlisted actions yet.", fontSize = 13.sp, color = Muted)
     store.commands().forEach { cmd ->
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
             Text("${cmd.name} → ${cmd.action}", fontSize = 13.sp,
-                modifier = Modifier.weight(1f).padding(top = 10.dp))
+                modifier = Modifier.weight(1f), maxLines = 2,
+                overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.size(8.dp))
             OutlinedButton(onClick = {
                 store.saveCommands(store.commands().filter { it.name != cmd.name })
                 NetService.instance?.announceAll(); onChanged()
-            }) { Text("Remove") }
+            }, modifier = Modifier.heightIn(min = 44.dp)) { Text("Remove", maxLines = 1) }
         }
     }
+    Spacer(Modifier.height(8.dp))
     OutlinedTextField(name, { name = it }, label = { Text("Name (e.g. Ring phone)") },
-        modifier = Modifier.fillMaxWidth(), singleLine = true)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth()) {
-        actions.take(3).forEach { a ->
-            FilterChip(selected = action == a, onClick = { action = a },
-                label = { Text(a, fontSize = 11.sp) })
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(8.dp))
+    // 2-column selectable grid — wraps cleanly at any width/font scale.
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        actions.chunked(2).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()) {
+                row.forEach { a ->
+                    val selectedAction = action == a
+                    OutlinedButton(onClick = { action = a },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (selectedAction) CardSelected else Color.Transparent,
+                            contentColor = if (selectedAction) Accent else Ink),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        Text(a, fontSize = 13.sp, textAlign = TextAlign.Center,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (row.size == 1) Spacer(Modifier.weight(1f))
+            }
         }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth()) {
-        actions.drop(3).take(3).forEach { a ->
-            FilterChip(selected = action == a, onClick = { action = a },
-                label = { Text(a, fontSize = 11.sp) })
-        }
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-        modifier = Modifier.fillMaxWidth()) {
-        actions.drop(6).forEach { a ->
-            FilterChip(selected = action == a, onClick = { action = a },
-                label = { Text(a, fontSize = 11.sp) })
-        }
-    }
+    Spacer(Modifier.height(10.dp))
     Button(onClick = {
         if (name.isNotBlank()) {
             store.saveCommands(store.commands().filter { it.name != name.trim() } +
@@ -650,5 +1007,6 @@ fun AllowlistEditor(store: Store, onChanged: () -> Unit) {
             name = ""
             NetService.instance?.announceAll(); onChanged()
         }
-    }) { Text("Add action") }
+    }, enabled = name.isNotBlank(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Add action") }
 }

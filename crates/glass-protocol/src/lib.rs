@@ -131,22 +131,40 @@ pub fn read_frame(r: &mut impl Read) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------- session
 /// One direction of the encrypted session. Nonce = direction tag (4-byte BE,
 /// 0 = initiator->responder, 1 = reverse) || 8-byte BE counter from 0.
+/// How far ahead of the smallest unseen counter a frame may be and still be
+/// accepted. Senders encrypt and write from several threads (Android
+/// `Conn.sendMsg` encrypts and writes as two steps), so frames can arrive
+/// reordered by a few positions; the nonce on the wire carries the counter,
+/// so a receiver can decrypt them out of order instead of dying. The window
+/// bounds the replay bookkeeping.
+pub const REORDER_WINDOW: u64 = 1024;
+
 #[derive(Clone)]
 pub struct CryptoHalf {
     key: [u8; 32],
     direction: u32,
+    /// Send side: next counter to encrypt with. Receive side: unused mirror
+    /// kept in step with `floor` for diagnostics.
     counter: u64,
+    /// Receive side: smallest counter not yet seen. Anything below it is a
+    /// replay (or hopelessly late) and is rejected.
+    floor: u64,
+    /// Receive side: counters above `floor` already seen (arrived early).
+    seen_ahead: std::collections::BTreeSet<u64>,
 }
 impl CryptoHalf {
     pub fn new(key: [u8; 32], direction: u32) -> Self {
-        Self { key, direction, counter: 0 }
+        Self { key, direction, counter: 0, floor: 0, seen_ahead: Default::default() }
     }
-    fn nonce(&self) -> [u8; 12] {
+    /// Next send counter (send half) / smallest unseen counter (recv half).
+    pub fn counter(&self) -> u64 { self.counter }
+    fn nonce_for(&self, counter: u64) -> [u8; 12] {
         let mut n = [0u8; 12];
         n[..4].copy_from_slice(&self.direction.to_be_bytes());
-        n[4..].copy_from_slice(&self.counter.to_be_bytes());
+        n[4..].copy_from_slice(&counter.to_be_bytes());
         n
     }
+    fn nonce(&self) -> [u8; 12] { self.nonce_for(self.counter) }
     /// Returns wire payload: nonce(12) || ciphertext.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let cipher = ChaCha20Poly1305::new((&self.key).into());
@@ -159,20 +177,43 @@ impl CryptoHalf {
         out.extend_from_slice(&ct);
         Ok(out)
     }
+    /// Decrypt one wire frame. Tolerates reordering and gaps within
+    /// REORDER_WINDOW (a dropped or reordered frame must not kill the
+    /// session — that was the v0.2.1 pairing-loop bug: one out-of-order
+    /// frame disconnected the peer, which reconnected and repeated).
+    /// Replays, wrong-direction frames, frames beyond the window and
+    /// authentication failures are still rejected, and a failed frame does
+    /// NOT consume its counter, so the genuine frame can still arrive.
     pub fn decrypt(&mut self, wire: &[u8]) -> Result<Vec<u8>> {
         if wire.len() < 12 {
             return Err(Error::Crypto);
         }
         let (nonce, ct) = wire.split_at(12);
-        // Replay / out-of-order guard: nonce must be exactly the expected one.
-        if nonce != self.nonce() {
+        if nonce[..4] != self.direction.to_be_bytes() {
+            return Err(Error::Crypto);
+        }
+        let counter = u64::from_be_bytes(nonce[4..].try_into().unwrap());
+        if counter < self.floor
+            || counter > self.floor.saturating_add(REORDER_WINDOW)
+            || self.seen_ahead.contains(&counter)
+        {
             return Err(Error::Crypto);
         }
         let cipher = ChaCha20Poly1305::new((&self.key).into());
         let pt = cipher
             .decrypt(Nonce::from_slice(nonce), ct)
             .map_err(|_| Error::Crypto)?;
-        self.counter += 1;
+        // Authenticated: mark seen and advance the floor over any
+        // contiguous run that arrived early.
+        if counter == self.floor {
+            self.floor += 1;
+            while self.seen_ahead.remove(&self.floor) {
+                self.floor += 1;
+            }
+        } else {
+            self.seen_ahead.insert(counter);
+        }
+        self.counter = self.floor;
         Ok(pt)
     }
 }
@@ -291,6 +332,135 @@ pub fn allowed_unpaired(msg: &Message) -> bool {
         msg,
         Message::PairRequest { .. } | Message::PairAccept {} | Message::PairReject {}
     )
+}
+
+/// State-only announce messages that are safe to hold while pairing is
+/// pending and replay on accept (latest of each type wins). Everything else
+/// from an unpaired peer (clipboard, notifications, file chunks, screen
+/// frames, commands…) is dropped, never queued: it would be stale by the
+/// time pairing completes, and the peer re-announces after `pair_accept`.
+pub fn is_announce_state(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::Capabilities { .. }
+            | Message::CommandList { .. }
+            | Message::Battery { .. }
+            | Message::Connectivity { .. }
+            | Message::Media { .. }
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateAction {
+    /// Hand the message to the feature handlers.
+    Deliver,
+    /// Feature message from an unpaired peer, held (announce state only).
+    QueuedPrePair,
+    /// Feature message from an unpaired peer, dropped.
+    DroppedPrePair,
+    /// A pair_request arrived: show the accept/reject UI with the code.
+    ShowPairing,
+    /// pair_accept arrived: now paired; drain `take_queued` and re-announce.
+    PairedNow,
+    /// pair_reject arrived.
+    Rejected,
+}
+
+/// Pairing state machine for one connection (PROTOCOL.md "Pairing flow").
+///
+/// The v0.2.1 deadlock this fixes: trust can be asymmetric — e.g. the phone
+/// saved trust and sent `pair_accept`, but the desktop disconnected (crypto
+/// reorder) before processing it, so the desktop never saved trust. On every
+/// reconnect the phone believed it was paired, sent its announce burst
+/// (capabilities/command_list/battery/connectivity/media) and no
+/// pair_request; the desktop rejected each message, showed no accept UI
+/// (that only appeared on pair_request) and the pair looped forever.
+///
+/// Rules encoded here:
+/// - Either side may send pair_request when unpaired (not only the
+///   initiator), exactly once per connection — this heals asymmetry by
+///   putting an accept prompt on the peer that thinks it is already paired.
+/// - Feature messages before pairing never disconnect and never reach the
+///   handlers; announce state is queued latest-per-type for replay on
+///   accept, the rest is counted and dropped.
+/// - The first pre-pair feature message is itself evidence the peer wants
+///   to pair: `pre_pair_feature_seen` tells the UI to surface the pairing
+///   panel with the code even though no pair_request arrived.
+/// - Accept is idempotent: pair_accept while already paired is PairedNow
+///   again (re-announce), never an error.
+#[derive(Debug, Clone)]
+pub struct PairingGate {
+    paired: bool,
+    pair_request_sent: bool,
+    pub pre_pair_count: u64,
+    queued: Vec<Message>,
+}
+impl PairingGate {
+    pub fn new(paired: bool) -> Self {
+        Self { paired, pair_request_sent: false, pre_pair_count: 0, queued: Vec::new() }
+    }
+    pub fn is_paired(&self) -> bool { self.paired }
+    /// True once per connection when unpaired: caller sends pair_request
+    /// (initiator or responder — see above) and shows the code.
+    pub fn should_send_pair_request(&mut self) -> bool {
+        if self.paired || self.pair_request_sent {
+            return false;
+        }
+        self.pair_request_sent = true;
+        true
+    }
+    /// Peer sent feature traffic while we consider it unpaired — surface
+    /// the pairing panel (it probably thinks it is already paired).
+    pub fn pre_pair_feature_seen(&self) -> bool { self.pre_pair_count > 0 }
+    pub fn on_incoming(&mut self, msg: &Message) -> GateAction {
+        match msg {
+            Message::PairRequest { .. } => {
+                if self.paired { GateAction::Deliver } else { GateAction::ShowPairing }
+            }
+            Message::PairAccept {} => {
+                self.paired = true;
+                GateAction::PairedNow
+            }
+            Message::PairReject {} => GateAction::Rejected,
+            _ if self.paired => GateAction::Deliver,
+            _ => {
+                self.pre_pair_count += 1;
+                if is_announce_state(msg) {
+                    self.queued.retain(|m| m.type_name() != msg.type_name());
+                    self.queued.push(msg.clone());
+                    GateAction::QueuedPrePair
+                } else {
+                    GateAction::DroppedPrePair
+                }
+            }
+        }
+    }
+    /// Local user accepted: mark paired, return queued announce state to
+    /// replay through the handlers.
+    pub fn accept_local(&mut self) -> Vec<Message> {
+        self.paired = true;
+        std::mem::take(&mut self.queued)
+    }
+    pub fn take_queued(&mut self) -> Vec<Message> { std::mem::take(&mut self.queued) }
+}
+
+/// Glare tie-break for duplicate connections: when both devices connect to
+/// each other at once there are two TCP connections for one peer. Both
+/// sides must keep the same one or each closes the other's keeper and both
+/// die. Rule: the connection initiated by the lexicographically smaller
+/// device id wins. Returns true if the NEW connection should replace the
+/// existing one. Same-direction duplicates (a reconnect) keep the newest.
+pub fn keep_new_connection(
+    my_id: &str,
+    peer_id: &str,
+    existing_i_am_initiator: bool,
+    new_i_am_initiator: bool,
+) -> bool {
+    if existing_i_am_initiator == new_i_am_initiator {
+        return true; // reconnect in the same direction: newest wins
+    }
+    let winner_initiator_is_me = my_id < peer_id;
+    new_i_am_initiator == winner_initiator_is_me
 }
 
 // ---------------------------------------------------------------- messages
@@ -576,6 +746,98 @@ mod tests {
         *tampered.last_mut().unwrap() ^= 1;
         assert!(b.decrypt(&tampered).is_err());
         assert_eq!(b.decrypt(&w1).unwrap(), b"two");
+    }
+
+    #[test]
+    fn crypto_tolerates_reorder_gap_and_still_rejects_replay() {
+        // Regression (v0.2.1 pairing loop): Android encrypts and writes as
+        // two steps from several threads, so frames arrive reordered. The
+        // old strict "nonce must be exactly next" check disconnected the
+        // peer on the first reordered frame; it reconnected and repeated.
+        let key = [4u8; 32];
+        let mut a = CryptoHalf::new(key, 0);
+        let mut b = CryptoHalf::new(key, 0);
+        let w: Vec<Vec<u8>> = (0..6).map(|i| a.encrypt(format!("m{i}").as_bytes()).unwrap()).collect();
+        // Reordered delivery, including a gap that fills in late.
+        assert_eq!(b.decrypt(&w[1]).unwrap(), b"m1");
+        assert_eq!(b.decrypt(&w[0]).unwrap(), b"m0");
+        assert_eq!(b.decrypt(&w[4]).unwrap(), b"m4");
+        assert_eq!(b.decrypt(&w[2]).unwrap(), b"m2");
+        assert!(b.decrypt(&w[4]).is_err(), "replay of early frame must fail");
+        assert_eq!(b.decrypt(&w[3]).unwrap(), b"m3");
+        assert!(b.decrypt(&w[3]).is_err(), "replay below floor must fail");
+        assert_eq!(b.decrypt(&w[5]).unwrap(), b"m5");
+        // Wrong direction and far-future counters are rejected, and a
+        // tampered frame does not consume its counter.
+        let mut rev = CryptoHalf::new(key, 1);
+        assert!(b.decrypt(&rev.encrypt(b"nope").unwrap()).is_err());
+        let w6 = a.encrypt(b"m6").unwrap();
+        let mut bad = w6.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(b.decrypt(&bad).is_err());
+        assert_eq!(b.decrypt(&w6).unwrap(), b"m6");
+    }
+
+    #[test]
+    fn pairing_gate_heals_asymmetric_trust() {
+        // Phone thinks it is paired: announce burst, no pair_request.
+        let mut gate = PairingGate::new(false);
+        assert!(gate.should_send_pair_request(), "responder must also ask");
+        assert!(!gate.should_send_pair_request(), "only once per connection");
+        for m in [
+            Message::Capabilities { features: vec!["media".into()] },
+            Message::CommandList { names: vec![] },
+            Message::Battery { level: 80, charging: false },
+            Message::Connectivity { signal: -1, network: "Wi-Fi".into() },
+            Message::Media { title: "t".into(), artist: "a".into(), playing: true, volume: 50 },
+        ] {
+            assert_eq!(gate.on_incoming(&m), GateAction::QueuedPrePair);
+        }
+        assert!(gate.pre_pair_feature_seen());
+        assert_eq!(gate.pre_pair_count, 5);
+        // Non-announce feature traffic is dropped, not queued.
+        assert_eq!(
+            gate.on_incoming(&Message::Clipboard { text: "secret".into() }),
+            GateAction::DroppedPrePair
+        );
+        // Latest announce state wins.
+        assert_eq!(
+            gate.on_incoming(&Message::Battery { level: 79, charging: true }),
+            GateAction::QueuedPrePair
+        );
+        let replay = gate.accept_local();
+        assert!(gate.is_paired());
+        assert_eq!(replay.len(), 5);
+        assert!(replay.contains(&Message::Battery { level: 79, charging: true }));
+        assert_eq!(gate.on_incoming(&Message::Ping { msg: "x".into() }), GateAction::Deliver);
+        // Idempotent accept from the peer side too.
+        let mut g2 = PairingGate::new(true);
+        assert!(!g2.should_send_pair_request());
+        assert_eq!(g2.on_incoming(&Message::PairAccept {}), GateAction::PairedNow);
+        let mut g3 = PairingGate::new(false);
+        assert_eq!(
+            g3.on_incoming(&Message::PairRequest { name: "Phone".into() }),
+            GateAction::ShowPairing
+        );
+    }
+
+    #[test]
+    fn glare_tie_break_agrees_on_both_sides() {
+        // "aaa" < "bbb", so the aaa-initiated connection must win on both
+        // seats and in both arrival orders (otherwise each side closes the
+        // other's keeper and both connections die).
+        // aaa's seat: existing aaa-initiated, new bbb-initiated -> keep old.
+        assert!(!keep_new_connection("aaa", "bbb", true, false));
+        // aaa's seat: existing bbb-initiated, new aaa-initiated -> keep new.
+        assert!(keep_new_connection("aaa", "bbb", false, true));
+        // bbb's seat: existing aaa-initiated (bbb responder), new
+        // bbb-initiated -> keep old (the aaa-initiated one).
+        assert!(!keep_new_connection("bbb", "aaa", false, true));
+        // bbb's seat: existing bbb-initiated, new aaa-initiated -> keep new.
+        assert!(keep_new_connection("bbb", "aaa", true, false));
+        // Same-direction reconnect: newest wins on the receiving side.
+        assert!(keep_new_connection("aaa", "bbb", false, false));
+        assert!(keep_new_connection("bbb", "aaa", true, true));
     }
 
     #[test]

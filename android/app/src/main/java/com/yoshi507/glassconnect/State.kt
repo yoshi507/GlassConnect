@@ -6,13 +6,32 @@ import org.json.JSONObject
 
 data class DeviceUi(
     val id: String, val name: String, val type: String, val addr: String,
-    val connected: Boolean = false, val paired: Boolean = false,
+    val connected: Boolean = false,
+    /** Mutual pairing on the live connection — the ONLY state that
+     *  enables feature actions. Local trust alone never sets this. */
+    val paired: Boolean = false,
+    /** In the local trusted store (may still be unpaired on the peer). */
+    val trusted: Boolean = false,
     val trust: String = "unknown", // trusted|unknown|pubkey_changed
+    /** offline|online|connecting|awaiting_peer|awaiting_local|paired|rejected|key_changed */
+    val state: String = "offline",
     val pairingCode: String = "", val battery: String = "",
     val capabilities: List<String> = emptyList(),
     val commandNames: List<String> = emptyList(),
     val connectivity: String = "",
-)
+) {
+    val statusLabel: String get() = when {
+        trust == "pubkey_changed" && connected -> "Key changed — check before pairing"
+        state == "paired" -> "Paired"
+        state == "awaiting_peer" -> "Pairing — waiting for the other device to accept"
+        state == "awaiting_local" -> "Pairing — check the code and accept"
+        state == "connecting" -> "Connecting…"
+        state == "rejected" -> "Pairing rejected"
+        connected -> "Connected — not paired yet"
+        trusted -> "Trusted — offline"
+        else -> "Online — not paired"
+    }
+}
 data class NotifUi(val peer: String, val id: String, val app: String, val title: String,
                    val text: String, val actions: List<String>)
 data class SmsUi(val address: String, val body: String, val date: Long)

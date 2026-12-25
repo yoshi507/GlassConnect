@@ -6,13 +6,25 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use eframe::egui;
 use glass_protocol::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// CI-only test hook (off by default): GLASSCONNECT_AUTO_ACCEPT=1 makes the
+/// desktop auto-accept pairing, echo its log to stderr and, once paired,
+/// send a ping/clipboard/file probe. Used by the emulator smoke test so the
+/// phone pairs against the REAL desktop binary. Never set this in normal
+/// use — it skips the 6-digit code confirmation.
+fn auto_accept() -> bool {
+    std::env::var("GLASSCONNECT_AUTO_ACCEPT").map(|v| v == "1").unwrap_or(false)
+}
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 // ------------------------------------------------------------------ config
 #[derive(Clone, Serialize, Deserialize)]
@@ -115,6 +127,8 @@ impl Config {
 // ------------------------------------------------------------------ conn
 #[derive(Clone)]
 struct ConnHandle {
+    conn_id: u64,
+    is_initiator: bool,
     peer_id: String,
     name: String,
     device_type: String,
@@ -140,8 +154,9 @@ impl ConnHandle {
 enum Event {
     Discovered(Announce, SocketAddr),
     Connected(Box<ConnHandle>, bool), // handle, is_initiator
-    Msg(String, Message),
-    Disconnected(String, String),
+    Msg(String, u64, Message), // peer, conn_id, msg
+    Disconnected(String, u64, String), // peer, conn_id, why
+    ConnectFailed(String, String), // addr, why
     Log(String),
     ScreenError(String),
 }
@@ -157,6 +172,8 @@ struct NetCtx {
 fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
     let addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
     let _ = stream.set_nodelay(true);
+    // A peer that never finishes the handshake must not pin a thread.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let session = if initiator {
         handshake_initiator(&mut stream, &ctx.ident, &ctx.id, &ctx.name, "desktop", true)
     } else {
@@ -164,8 +181,16 @@ fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
     };
     let mut session = match session {
         Ok(s) => s,
-        Err(e) => { let _ = ctx.tx.send(Event::Log(format!("handshake with {addr} failed: {e}"))); return; }
+        Err(e) => {
+            if initiator {
+                let _ = ctx.tx.send(Event::ConnectFailed(addr.clone(), format!("handshake failed: {e}")));
+            } else {
+                let _ = ctx.tx.send(Event::Log(format!("handshake with {addr} failed: {e}")));
+            }
+            return;
+        }
     };
+    let _ = stream.set_read_timeout(None);
     let trust = ctx.trusted.lock().unwrap().check(&session.peer.id, &session.peer.pubkey);
     let (trust_s, paired) = match trust {
         TrustCheck::Trusted => ("trusted", true),
@@ -174,7 +199,10 @@ fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
     };
     let paired_flag = Arc::new(AtomicBool::new(paired));
     let write_half = match stream.try_clone() { Ok(s) => s, Err(_) => return };
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst);
     let handle = ConnHandle {
+        conn_id,
+        is_initiator: initiator,
         peer_id: session.peer.id.clone(),
         name: session.peer.name.clone(),
         device_type: session.peer.device_type.clone(),
@@ -190,25 +218,29 @@ fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
     loop {
         let wire = match read_frame(&mut stream) {
             Ok(w) => w,
-            Err(e) => { let _ = ctx.tx.send(Event::Disconnected(peer_id, e.to_string())); return; }
+            Err(e) => { let _ = ctx.tx.send(Event::Disconnected(peer_id, conn_id, e.to_string())); return; }
         };
+        // Decrypt tolerates reordered/gapped counters within the protocol
+        // window; only a replay, wrong direction or auth failure lands here.
         let plain = match session.recv.decrypt(&wire) {
             Ok(p) => p,
-            Err(e) => { let _ = ctx.tx.send(Event::Disconnected(peer_id, format!("decrypt: {e}"))); return; }
+            Err(e) => {
+                let _ = ctx.tx.send(Event::Disconnected(peer_id, conn_id,
+                    format!("decrypt: {e} (expected counter {})", session.recv.counter())));
+                return;
+            }
         };
         let msg: Message = match serde_json::from_slice(&plain) {
             Ok(m) => m,
             Err(e) => { let _ = ctx.tx.send(Event::Log(format!("bad message from {peer_id}: {e}"))); continue; }
         };
-        if !paired_flag.load(Ordering::SeqCst) && !allowed_unpaired(&msg) {
-            let _ = ctx.tx.send(Event::Log(format!(
-                "rejected {} from unpaired peer {}", msg.type_name(), peer_id)));
-            continue;
-        }
         if matches!(msg, Message::PairAccept {}) {
             paired_flag.store(true, Ordering::SeqCst);
         }
-        if ctx.tx.send(Event::Msg(peer_id.clone(), msg)).is_err() { return; }
+        // Pairing gate lives in the App: pre-pair feature messages are
+        // queued/suppressed there and surface the pairing panel instead of
+        // being rejected one by one in the log.
+        if ctx.tx.send(Event::Msg(peer_id.clone(), conn_id, msg)).is_err() { return; }
     }
 }
 
@@ -281,7 +313,7 @@ fn connect_to(addr: SocketAddr, cfg: &Config, trusted: Arc<Mutex<TrustedStore>>,
     std::thread::spawn(move || {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
             Ok(s) => handle_conn(s, true, ctx),
-            Err(e) => { let _ = tx.send(Event::Log(format!("connect {addr} failed: {e}"))); }
+            Err(e) => { let _ = tx.send(Event::ConnectFailed(addr.to_string(), e.to_string())); }
         }
     });
 }
@@ -560,6 +592,9 @@ struct App {
     rx: mpsc::Receiver<Event>,
     devices: HashMap<String, DeviceInfo>,
     conns: HashMap<String, ConnHandle>,
+    gates: HashMap<String, PairingGate>,
+    connecting: HashSet<String>, // addrs with a connect in flight
+    last_connect: HashMap<String, Instant>,
     selected: Option<String>,
     log: Vec<String>,
     notifications: Vec<Notif>,
@@ -568,6 +603,7 @@ struct App {
     remote_path: String,
     remote_entries: Vec<FileEntry>,
     pending_pair: Option<String>, // peer_id awaiting our accept/reject
+    ci_probed: HashSet<String>, // peers already sent the CI probe
     incoming: HashMap<String, Incoming>,
     outgoing: HashMap<String, (String, PathBuf)>, // transfer_id -> (peer_id, path)
     screen_tex: Option<egui::TextureHandle>,
@@ -622,11 +658,12 @@ impl App {
         Self {
             last_cfg_json: serde_json::to_string(&cfg).unwrap_or_default(),
             cfg, cfg_path, trusted, trusted_path, tx, rx,
-            devices, conns: HashMap::new(), selected: None,
+            devices, conns: HashMap::new(), gates: HashMap::new(),
+            connecting: HashSet::new(), last_connect: HashMap::new(), selected: None,
             log: vec!["GlassConnect started".into()],
             notifications: Vec::new(), sms_threads: Vec::new(), media: None,
             remote_path: String::new(), remote_entries: Vec::new(),
-            pending_pair: None, incoming: HashMap::new(), outgoing: HashMap::new(),
+            pending_pair: None, ci_probed: HashSet::new(), incoming: HashMap::new(), outgoing: HashMap::new(),
             screen_tex: None, screen_dims: (0, 0), screen_seq: 0, viewing: false,
             share_stop: None, share_dims: (1920, 1080), screen_error: String::new(), screen_drag_start: None,
             last_clip: clipboard_get().unwrap_or_default(),
@@ -642,6 +679,7 @@ impl App {
 
     fn log(&mut self, s: impl Into<String>) {
         let s = s.into();
+        if auto_accept() { eprintln!("GLASSCONNECT-CI {s}"); }
         self.log.push(s);
         if self.log.len() > 300 { self.log.drain(..100); }
     }
@@ -657,8 +695,73 @@ impl App {
     }
     fn send_to(&mut self, peer: &str, msg: &Message) {
         if let Some(c) = self.conns.get(peer).cloned() {
+            // Never send feature traffic to an unpaired peer (the old
+            // periodic battery did, and the phone rejected every one).
+            if !c.paired.load(Ordering::SeqCst) && !allowed_unpaired(msg) {
+                return;
+            }
             if let Err(e) = c.send(msg) { self.log(format!("send {} failed: {e}", msg.type_name())); }
         }
+    }
+
+    /// Manual connect with dedupe + backoff: ignore repeat clicks while a
+    /// connect is in flight, already connected, or within 2s of the last
+    /// attempt to the same address (no connection spam / glare storms).
+    fn connect(&mut self, addr: SocketAddr) {
+        let key = addr.to_string();
+        if self.conns.values().any(|c| c.addr == key) {
+            self.log(format!("already connected to {key}"));
+            return;
+        }
+        if self.connecting.contains(&key) {
+            self.log(format!("already connecting to {key}…"));
+            return;
+        }
+        if let Some(t) = self.last_connect.get(&key) {
+            if t.elapsed() < Duration::from_secs(2) {
+                self.log(format!("connect to {key} throttled — wait a moment"));
+                return;
+            }
+        }
+        self.last_connect.insert(key.clone(), Instant::now());
+        self.connecting.insert(key);
+        connect_to(addr, &self.cfg, self.trusted.clone(), self.tx.clone());
+    }
+
+    fn accept_pair(&mut self, ctx: &egui::Context, peer: &str) {
+        let Some(c) = self.conns.get(peer).cloned() else { return };
+        c.paired.store(true, Ordering::SeqCst);
+        self.trust_peer(&c);
+        let replay = self.gates.entry(peer.to_string())
+            .or_insert_with(|| PairingGate::new(false)).accept_local();
+        self.send_to(peer, &Message::PairAccept {});
+        self.announce_self(peer);
+        self.pending_pair = None;
+        self.log(format!("paired with {}", c.name));
+        for m in replay { self.handle_msg(ctx, peer.to_string(), m); }
+        self.ci_probe(peer);
+    }
+
+    /// CI probe (GLASSCONNECT_AUTO_ACCEPT=1 only): once paired, prove the
+    /// real desktop->phone path with a ping, clipboard and a small file.
+    fn ci_probe(&mut self, peer: &str) {
+        if !auto_accept() || !self.ci_probed.insert(peer.to_string()) { return; }
+        self.log("CI probe: sending ping/clipboard/file to paired peer");
+        self.send_to(peer, &Message::Ping { msg: "ci hello from desktop".into() });
+        self.send_to(peer, &Message::Clipboard { text: "ci-clipboard-from-desktop".into() });
+        let path = std::env::temp_dir().join("glassconnect-ci-hello.txt");
+        if std::fs::write(&path, b"glassconnect-ci-file\n".repeat(100)).is_ok() {
+            self.start_file_send(peer, path);
+        }
+    }
+
+    fn reject_pair(&mut self, peer: &str) {
+        if let Some(c) = self.conns.get(peer).cloned() {
+            self.send_to(peer, &Message::PairReject {});
+            c.shutdown();
+            self.log(format!("pairing with {} rejected", c.name));
+        }
+        self.pending_pair = None;
     }
 
     fn announce_self(&mut self, peer: &str) {
@@ -714,36 +817,138 @@ impl App {
                     d.addr = Some(SocketAddr::new(addr.ip(), a.port));
                     d.last_seen = Some(Instant::now());
                 }
+                Event::ConnectFailed(addr, why) => {
+                    self.connecting.remove(&addr);
+                    self.log(format!("connect {addr} failed: {why}"));
+                }
                 Event::Connected(handle, initiator) => {
                     let peer = handle.peer_id.clone();
-                    let paired = handle.paired.load(Ordering::SeqCst);
-                    self.log(format!("connected to {} ({}) via {} — {}",
-                        handle.name, handle.device_type, handle.addr,
-                        if paired { "trusted" } else { "not paired yet" }));
-                    if handle.trust == "pubkey_changed" {
-                        self.log(format!("WARNING: {} presented a DIFFERENT key than the trusted one — re-pair only if you expect this", handle.name));
+                    self.connecting.remove(&handle.addr);
+                    // Duplicate connection for the same peer (both sides
+                    // connected at once, or a reconnect): keep exactly one,
+                    // chosen by the protocol glare tie-break so both devices
+                    // keep the same connection.
+                    let duplicate_loser = match self.conns.get(&peer) {
+                        Some(existing) => !keep_new_connection(
+                            &self.cfg.id, &peer, existing.is_initiator, handle.is_initiator),
+                        None => false,
+                    };
+                    if duplicate_loser {
+                        self.log(format!("closing duplicate connection to {} (keeping the existing one)", handle.name));
+                        handle.shutdown();
+                    } else {
+                        if let Some(existing) = self.conns.get(&peer).cloned() {
+                            self.log(format!("replacing duplicate connection to {}", handle.name));
+                            existing.shutdown();
+                        }
+                        let paired = handle.paired.load(Ordering::SeqCst);
+                        self.log(format!("connected to {} ({}) via {} — {}",
+                            handle.name, handle.device_type, handle.addr,
+                            if paired { "paired (trusted)" } else { "not paired yet" }));
+                        if handle.trust == "pubkey_changed" {
+                            self.log(format!("WARNING: {} presented a DIFFERENT key than the trusted one — re-pair only if you expect this", handle.name));
+                        }
+                        let d = self.devices.entry(peer.clone()).or_default();
+                        d.name = handle.name.clone();
+                        d.device_type = handle.device_type.clone();
+                        d.last_seen = Some(Instant::now());
+                        let code = handle.pairing_code.clone();
+                        let name = handle.name.clone();
+                        self.conns.insert(peer.clone(), (*handle).clone());
+                        self.gates.insert(peer.clone(), PairingGate::new(paired));
+                        if self.selected.is_none() { self.selected = Some(peer.clone()); }
+                        if paired {
+                            self.announce_self(&peer);
+                        } else {
+                            // Ask to pair whichever side initiated. If the
+                            // phone already trusts us it will never send a
+                            // pair_request of its own (asymmetric trust) —
+                            // ours puts an accept prompt on the phone, and
+                            // its announce burst surfaces the panel here.
+                            let ask = self.gates.get_mut(&peer)
+                                .map(|g| g.should_send_pair_request()).unwrap_or(false);
+                            if ask {
+                                let my_name = self.cfg.name.clone();
+                                self.send_to(&peer, &Message::PairRequest { name: my_name });
+                            }
+                            self.log(format!("pairing code {code} — accept on {name} or here if the codes match"));
+                            let _ = initiator;
+                        }
                     }
-                    let d = self.devices.entry(peer.clone()).or_default();
-                    d.name = handle.name.clone();
-                    d.device_type = handle.device_type.clone();
-                    d.last_seen = Some(Instant::now());
-                    self.conns.insert(peer.clone(), (*handle).clone());
-                    if self.selected.is_none() { self.selected = Some(peer.clone()); }
-                    if paired {
+                }
+                Event::Disconnected(peer, conn_id, why) => {
+                    // Only the live connection may clear state; a stale
+                    // duplicate closing must not disconnect its replacement.
+                    if self.conns.get(&peer).map(|c| c.conn_id) == Some(conn_id) {
+                        self.conns.remove(&peer);
+                        self.gates.remove(&peer);
+                        if self.pending_pair.as_deref() == Some(&peer) { self.pending_pair = None; }
+                        self.log(format!("disconnected {peer}: {why}"));
+                    }
+                }
+                Event::Msg(peer, conn_id, msg) => {
+                    if self.conns.get(&peer).map(|c| c.conn_id) != Some(conn_id) {
+                        // Stale duplicate connection: ignore its traffic.
+                    } else if matches!(msg, Message::PairRequest { .. })
+                        && self.conns.get(&peer).map(|c| c.paired.load(Ordering::SeqCst)).unwrap_or(false)
+                    {
+                        // We trust them but they don't trust us (asymmetric):
+                        // re-confirm pairing instead of showing a prompt.
+                        self.log("peer asked to pair again — re-confirming (already trusted here)");
+                        self.send_to(&peer, &Message::PairAccept {});
                         self.announce_self(&peer);
-                    } else if initiator {
-                        // We initiated: ask to pair; code is shown here and on the peer.
-                        let name = self.cfg.name.clone();
-                        self.send_to(&peer, &Message::PairRequest { name });
-                        self.log(format!("pairing code {} — confirm it matches on {}", handle.pairing_code, handle.name));
+                    } else {
+                        let paired_now = self.conns.get(&peer)
+                            .map(|c| c.paired.load(Ordering::SeqCst)).unwrap_or(false);
+                        let gate = self.gates.entry(peer.clone())
+                            .or_insert_with(|| PairingGate::new(paired_now));
+                        let action = gate.on_incoming(&msg);
+                        let pre_count = gate.pre_pair_count;
+                        match action {
+                            GateAction::Deliver | GateAction::Rejected => {
+                                if action == GateAction::Rejected {
+                                    if let Some(c) = self.conns.get(&peer).cloned() { c.shutdown(); }
+                                }
+                                self.handle_msg(ctx, peer, msg);
+                            }
+                            GateAction::ShowPairing => {
+                                self.pending_pair = Some(peer.clone());
+                                self.selected = Some(peer.clone());
+                                self.handle_msg(ctx, peer, msg);
+                            }
+                            GateAction::QueuedPrePair | GateAction::DroppedPrePair => {
+                                // Suppress (announce state is queued for
+                                // replay on accept); log once, not per
+                                // message, and surface the pairing panel.
+                                if pre_count == 1 {
+                                    let (name, code) = self.conns.get(&peer)
+                                        .map(|c| (c.name.clone(), c.pairing_code.clone()))
+                                        .unwrap_or_default();
+                                    self.pending_pair = Some(peer.clone());
+                                    self.selected = Some(peer.clone());
+                                    self.log(format!(
+                                        "{name} sent {} before pairing — it may already trust this desktop. Check code {code} matches and press Accept to pair.",
+                                        msg.type_name()));
+                                    notify_native("GlassConnect pairing",
+                                        &format!("{name} wants to pair. Code {code} — accept only if it matches."));
+                                }
+                            }
+                            GateAction::PairedNow => {
+                                self.handle_msg(ctx, peer.clone(), msg);
+                                let replay = self.gates.get_mut(&peer)
+                                    .map(|g| g.take_queued()).unwrap_or_default();
+                                for m in replay { self.handle_msg(ctx, peer.clone(), m); }
+                            }
+                        }
                     }
                 }
-                Event::Disconnected(peer, why) => {
-                    self.conns.remove(&peer);
-                    if self.pending_pair.as_deref() == Some(&peer) { self.pending_pair = None; }
-                    self.log(format!("disconnected {peer}: {why}"));
-                }
-                Event::Msg(peer, msg) => self.handle_msg(ctx, peer, msg),
+            }
+        }
+        // CI only: auto-accept a pending pairing (see auto_accept()).
+        if auto_accept() {
+            if let Some(peer) = self.pending_pair.clone() {
+                self.log(format!("CI auto-accepting pairing with {peer}"));
+                self.accept_pair(ctx, &peer);
             }
         }
     }
@@ -763,6 +968,7 @@ impl App {
                     self.trust_peer(&c);
                     self.log(format!("paired with {}", c.name));
                     self.announce_self(&peer);
+                    self.ci_probe(&peer.clone());
                 }
             }
             Message::PairReject {} => self.log("pairing rejected by peer"),
@@ -1108,7 +1314,9 @@ impl App {
         if self.last_battery_send.elapsed() > Duration::from_secs(60) {
             self.last_battery_send = Instant::now();
             if let Some((level, charging)) = battery_status() {
-                let peers: Vec<String> = self.conns.keys().cloned().collect();
+                let peers: Vec<String> = self.conns.values()
+                    .filter(|c| c.paired.load(Ordering::SeqCst))
+                    .map(|c| c.peer_id.clone()).collect();
                 for p in peers { self.send_to(&p, &Message::Battery { level, charging }); }
             }
         }
@@ -1151,49 +1359,82 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("GlassConnect");
-                ui.label(format!("{} · port {} · id {}", self.cfg.name, self.cfg.port, &self.cfg.id[..8.min(self.cfg.id.len())]));
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(38, 84, 124))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(format!("v{VERSION}"))
+                            .color(egui::Color32::WHITE).strong());
+                    });
+                ui.label(format!("{} · port {}", self.cfg.name, self.cfg.port));
                 if let Some((level, charging)) = battery_status() {
                     ui.label(format!("battery {level}%{}", if charging { " charging" } else { "" }));
                 }
-                ui.label(format!("{} connected", self.conns.len()));
+                let paired_n = self.conns.values()
+                    .filter(|c| c.paired.load(Ordering::SeqCst)).count();
+                if paired_n > 0 {
+                    ui.colored_label(egui::Color32::from_rgb(80, 200, 120),
+                        format!("● {paired_n} paired & connected"));
+                } else if !self.conns.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(230, 180, 80),
+                        "◐ pairing…");
+                } else {
+                    ui.label("○ no device connected");
+                }
             });
         });
 
-        // Pairing banner
+        // Pairing panel — prominent, above everything, until accepted/rejected.
         if let Some(peer) = self.pending_pair.clone() {
             if let Some(c) = self.conns.get(&peer).cloned() {
                 egui::TopBottomPanel::top("pair").show(ctx, |ui| {
+                    ui.add_space(6.0);
+                    ui.heading(format!("Pair with {}?", c.name));
                     ui.horizontal(|ui| {
-                        ui.strong(format!("Pair with {}?", c.name));
-                        ui.label(format!("Code: {}", c.pairing_code));
-                        ui.label("Only accept if the same code shows on the other device.");
-                        if c.trust == "pubkey_changed" {
-                            ui.colored_label(egui::Color32::RED, "WARNING: this device's key changed since you trusted it!");
+                        ui.label("Pairing code:");
+                        ui.label(egui::RichText::new(&c.pairing_code)
+                            .size(36.0).monospace().strong());
+                    });
+                    ui.label("Only accept if this exact code is shown on the other device.                               If the phone already says it is paired, accepting here completes pairing on this desktop.");
+                    if c.trust == "pubkey_changed" {
+                        ui.colored_label(egui::Color32::RED,
+                            "WARNING: this device's key changed since you trusted it! Only accept if you expect this (e.g. app reinstalled).");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_sized([150.0, 38.0],
+                            egui::Button::new(egui::RichText::new("Accept").size(17.0).strong())).clicked() {
+                            self.accept_pair(ctx, &peer);
                         }
-                        if ui.button("Accept").clicked() {
-                            c.paired.store(true, Ordering::SeqCst);
-                            self.trust_peer(&c);
-                            self.send_to(&peer, &Message::PairAccept {});
-                            self.announce_self(&peer);
-                            self.pending_pair = None;
-                            self.log(format!("paired with {}", c.name));
-                        }
-                        if ui.button("Reject").clicked() {
-                            self.send_to(&peer, &Message::PairReject {});
-                            c.shutdown();
-                            self.pending_pair = None;
+                        if ui.add_sized([150.0, 38.0],
+                            egui::Button::new(egui::RichText::new("Reject").size(17.0))).clicked() {
+                            self.reject_pair(&peer);
                         }
                     });
+                    ui.add_space(6.0);
                 });
             } else {
                 self.pending_pair = None;
             }
-        }
-        // Initiator-side pairing status
-        if let Some(c) = self.selected_conn() {
-            if !c.paired.load(Ordering::SeqCst) && self.pending_pair.is_none() {
+        } else if let Some(c) = self.selected_conn() {
+            // Connected but not paired and the peer has not asked (yet):
+            // still show the code and let the user accept here — this is
+            // the asymmetric-trust case where the phone thinks it is paired.
+            if !c.paired.load(Ordering::SeqCst) {
+                let peer = c.peer_id.clone();
                 egui::TopBottomPanel::top("pairing-wait").show(ctx, |ui| {
-                    ui.label(format!("Pairing with {} — code {} (accept on the other device)", c.name, c.pairing_code));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Pairing with {} — code", c.name));
+                        ui.label(egui::RichText::new(&c.pairing_code)
+                            .size(22.0).monospace().strong());
+                        ui.label("Accept on the phone, or here if the codes match:");
+                        if ui.button("Accept here").clicked() {
+                            self.accept_pair(ctx, &peer);
+                        }
+                        if ui.button("Reject").clicked() {
+                            self.reject_pair(&peer);
+                        }
+                    });
                 });
             }
         }
@@ -1215,9 +1456,20 @@ impl eframe::App for App {
                     if ui.selectable_label(selected, format!("{} ({})", d.name, d.device_type)).clicked() {
                         self.selected = Some(id.clone());
                     }
-                    ui.label(if connected {
-                        if paired { "connected · paired" } else { "connected · pairing…" }
-                    } else if online { "online" } else { "offline / trusted" });
+                    let is_trusted_dev = self.trusted.lock().unwrap().devices.contains_key(&id);
+                    if connected && paired {
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "● paired & connected");
+                    } else if connected {
+                        ui.colored_label(egui::Color32::from_rgb(230, 180, 80), "◐ connected — pairing…");
+                    } else if online && is_trusted_dev {
+                        ui.label("○ online · paired before");
+                    } else if online {
+                        ui.label("○ online · not paired");
+                    } else if is_trusted_dev {
+                        ui.label("○ offline · paired before");
+                    } else {
+                        ui.label("○ offline");
+                    }
                     if let Some((level, charging)) = d.battery {
                         ui.label(format!("battery {level}%{}", if charging { " charging" } else { "" }));
                     }
@@ -1227,7 +1479,7 @@ impl eframe::App for App {
                             if let Some(addr) = d.addr {
                                 if ui.button("Connect").clicked() {
                                     self.selected = Some(id.clone());
-                                    connect_to(addr, &self.cfg, self.trusted.clone(), self.tx.clone());
+                                    self.connect(addr);
                                 }
                             }
                         } else if ui.button("Disconnect").clicked() {
@@ -1255,12 +1507,12 @@ impl eframe::App for App {
                 let raw = self.direct_ip.trim().to_string();
                 let with_port = if raw.contains(':') { raw } else { format!("{raw}:{}", self.cfg.port) };
                 match with_port.parse::<SocketAddr>() {
-                    Ok(addr) => connect_to(addr, &self.cfg, self.trusted.clone(), self.tx.clone()),
+                    Ok(addr) => self.connect(addr),
                     Err(_) => {
                         // Hostname: resolve.
                         use std::net::ToSocketAddrs;
                         match with_port.to_socket_addrs().ok().and_then(|mut i| i.next()) {
-                            Some(addr) => connect_to(addr, &self.cfg, self.trusted.clone(), self.tx.clone()),
+                            Some(addr) => self.connect(addr),
                             None => self.log(format!("cannot resolve '{with_port}'")),
                         }
                     }
@@ -1272,7 +1524,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.main_panels(ui);
                 self.settings_panel(ui);
-                egui::CollapsingHeader::new("Log").default_open(true).show(ui, |ui| {
+                egui::CollapsingHeader::new("Diagnostics log").default_open(false).show(ui, |ui| {
                     for line in self.log.iter().rev().take(60) {
                         ui.label(line);
                     }
@@ -1291,7 +1543,28 @@ impl App {
         };
         if !conn.paired.load(Ordering::SeqCst) {
             ui.heading(format!("Pairing with {}…", conn.name));
-            ui.label(format!("Code: {}", conn.pairing_code));
+            ui.horizontal(|ui| {
+                ui.label("Pairing code:");
+                ui.label(egui::RichText::new(&conn.pairing_code)
+                    .size(36.0).monospace().strong());
+            });
+            ui.label("Check this code matches the one on the phone, then accept on the phone —                       or accept here. If the phone already says it is paired, accepting here                       is what completes pairing on this desktop.");
+            if conn.trust == "pubkey_changed" {
+                ui.colored_label(egui::Color32::RED,
+                    "WARNING: this device's key changed since you trusted it!");
+            }
+            let peer = conn.peer_id.clone();
+            ui.horizontal(|ui| {
+                if ui.add_sized([150.0, 38.0],
+                    egui::Button::new(egui::RichText::new("Accept").size(17.0).strong())).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.accept_pair(&ctx, &peer);
+                }
+                if ui.add_sized([150.0, 38.0],
+                    egui::Button::new(egui::RichText::new("Reject").size(17.0))).clicked() {
+                    self.reject_pair(&peer);
+                }
+            });
             return;
         }
         let peer = conn.peer_id.clone();
@@ -1660,7 +1933,7 @@ impl App {
             ui.separator();
             if ui.button("Copy diagnostics").clicked() {
                 let diag = format!(
-                    "GlassConnect 0.2.0\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\nplayerctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
+                    "GlassConnect {VERSION}\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\nplayerctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
                     self.cfg.name, self.cfg.id, self.cfg.port,
                     self.cfg_path.display(),
                     self.trusted.lock().unwrap().devices.keys().collect::<Vec<_>>(),
@@ -1760,6 +2033,28 @@ fn self_test() -> i32 {
     check("screen-frame-jpeg", frame_ok);
     check("path-traversal-guard", safe_join(std::path::Path::new("/tmp"), "../etc/passwd").is_err());
     check("unpaired-rejection", !allowed_unpaired(&Message::RunCommand { name: "x".into() }));
+    // v0.2.2 pairing-loop regressions: reordered frames decrypt, and the
+    // gate queues a pre-pair announce burst instead of rejecting it.
+    let reorder_ok = {
+        let key = [9u8; 32];
+        let mut a = CryptoHalf::new(key, 0);
+        let mut b = CryptoHalf::new(key, 0);
+        let w0 = a.encrypt(b"zero").unwrap();
+        let w1 = a.encrypt(b"one").unwrap();
+        b.decrypt(&w1).map(|p| p == b"one").unwrap_or(false)
+            && b.decrypt(&w0).map(|p| p == b"zero").unwrap_or(false)
+            && b.decrypt(&w0).is_err()
+    };
+    check("crypto-reorder-tolerated", reorder_ok);
+    let gate_ok = {
+        let mut g = PairingGate::new(false);
+        g.should_send_pair_request()
+            && g.on_incoming(&Message::Battery { level: 50, charging: false }) == GateAction::QueuedPrePair
+            && g.pre_pair_feature_seen()
+            && g.accept_local().len() == 1
+            && g.is_paired()
+    };
+    check("pairing-gate-asymmetric-trust", gate_ok);
     if failures == 0 {
         println!("SELF-TEST OK");
         0
@@ -1787,7 +2082,7 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("glassconnect 0.2.0");
+        println!("glassconnect {VERSION}");
         return;
     }
     // Tray icon on Windows/macOS (Linux needs GTK3/appindicator — see Settings).
@@ -1802,7 +2097,7 @@ fn main() {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GlassConnect")
+            .with_title(format!("GlassConnect v{VERSION}"))
             .with_inner_size([1100.0, 760.0]),
         ..Default::default()
     };

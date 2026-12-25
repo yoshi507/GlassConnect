@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version tag, e.g. v0.2.1"
+        description: "Version tag, e.g. v0.2.2"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
 env:
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 permissions:
@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y file libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libasound2-dev
+      - run: sudo apt-get update && sudo apt-get install -y file libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libssl-dev libasound2-dev
       - run: cargo test --workspace
       - run: cargo build --release -p glassconnect
       - run: ./target/release/glassconnect --self-test
@@ -49,7 +49,7 @@ jobs:
           Priority: optional
           Architecture: ${{ matrix.deb_arch }}
           Maintainer: yoshi507
-          Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libwayland-client0, libasound2, libssl3
+          Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2, libssl3
           Description: GlassConnect desktop - phone/desktop bridge with screen both ways
           CTL
           cat > pkg/usr/share/applications/glassconnect.desktop <<DESK
@@ -133,7 +133,34 @@ jobs:
           cp android/app/build/outputs/apk/release/app-release.apk "GlassConnect-v${VERSION}.apk"
           sha256sum "GlassConnect-v${VERSION}.apk" > "GlassConnect-v${VERSION}.apk.sha256"
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --print-certs "GlassConnect-v${VERSION}.apk"
+          "$APKSIGNER" verify --print-certs "GlassConnect-v${VERSION}.apk" | tee certs.txt
+          DIGEST=$(grep -i "SHA-256 digest" certs.txt | head -1 | sed 's/.*: //' | tr -d ': ' | tr 'A-F' 'a-f')
+          echo "signing cert SHA256: $DIGEST"
+          [ "$DIGEST" = "58f3e5ad53a8eddb775ab539b532cb54a8752ac1144d53af8af4e6e99d18af37" ] || { echo "signing cert changed! install-over would break"; exit 1; }
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          "$AAPT" dump badging "GlassConnect-v${VERSION}.apk" | head -1 | tee badging.txt
+          grep -q "versionCode='4'" badging.txt && grep -q "versionName='0.2.2'" badging.txt
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install-over check (release APK, emulator)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            APK=$(ls GlassConnect-v*.apk | head -1)
+            adb install "$APK"
+            adb install -r "$APK"
+            adb shell dumpsys package com.yoshi507.glassconnect | grep -E "versionCode|versionName" | head -4
+            adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionCode=4"
+            adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionName=0.2.2"
+            echo "INSTALL-OVER OK"
       - uses: actions/upload-artifact@v4
         with: {name: android, path: "GlassConnect-v*.apk\nGlassConnect-v*.apk.sha256"}
 
