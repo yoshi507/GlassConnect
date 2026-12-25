@@ -12,6 +12,9 @@
   within a window (replays/wrong-direction/auth failures still rejected);
   Android encrypt+write is atomic per connection, with a proper pairing
   state machine (local trust alone is never shown as "paired").
+- Android: socket writes moved off the main thread — phone-UI actions
+  (Ping, pair-accept, …) threw NetworkOnMainThreadException and silently
+  failed; found by the real-desktop emulator smoke test.
 - Desktop + Android UI redesign: prominent pairing panel/dialog with the
   code, honest paired/waiting states, status-bar-safe phone header.
 - CI: emulator smoke now pairs against the REAL desktop binary (Xvfb +

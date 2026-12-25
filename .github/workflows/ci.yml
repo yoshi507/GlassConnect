@@ -58,8 +58,9 @@ jobs:
             echo $! > desktop.pid
             for i in $(seq 1 30); do python3 -c "import socket;socket.create_connection(('127.0.0.1',1717),2).close()" 2>/dev/null && break; sleep 1; done
             set +e
-            python3 -u scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png 2>&1 | tee smoke.log
-            RC=${PIPESTATUS[0]}
+            python3 -u scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png > smoke.log 2>&1
+            RC=$?
+            cat smoke.log
             ls -l android-screenshot.png desktop-screenshot.png || echo "screenshot missing"
             cat desktop.log
             grep -q "paired with" desktop.log || RC=1
