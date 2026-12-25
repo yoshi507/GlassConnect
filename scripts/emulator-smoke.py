@@ -65,6 +65,14 @@ def wait_text(text, timeout=60):
         time.sleep(1)
     print("never saw:", text); return False
 
+def dismiss_dialogs():
+    """Emulator keyboard may pop a contacts-permission dialog over the UI."""
+    for label in ("DON\u2019T ALLOW", "DON'T ALLOW", "Deny", "No thanks"):
+        pos = find(dump(), label)
+        if pos:
+            tap(pos); print("dismissed dialog:", label, flush=True); time.sleep(1); return True
+    return False
+
 def screenshot(path):
     with open(path, "wb") as f:
         f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"],
@@ -85,7 +93,9 @@ for _ in range(5):
 assert tap_text("192.168.1.10"), "direct IP field not found"
 time.sleep(1)
 adb("shell", "input", "text", "10.0.2.2:1717"); time.sleep(1)
+dismiss_dialogs()
 adb("shell", "input", "keyevent", "111"); time.sleep(1)  # ESC closes keyboard
+dismiss_dialogs()
 # Last visible exact "Connect" is the direct-IP button.
 positions = []
 for node in ET.fromstring(dump()).iter("node"):
@@ -106,7 +116,8 @@ while time.time() < end:
     ts = texts(xml)
     if any(t.strip() == "Paired" for t in ts):
         paired = True; break
-    pos = find(xml, "Codes match")
+    dismiss_dialogs()
+    pos = find(dump(), "Codes match")
     if pos:
         tap(pos); print("tapped Codes match — pair", flush=True)
     time.sleep(2)

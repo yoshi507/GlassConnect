@@ -57,15 +57,18 @@ jobs:
             HOME="$RUNNER_TEMP/gc-home" DISPLAY=:99 GLASSCONNECT_AUTO_ACCEPT=1 ./target/release/glassconnect > desktop.log 2>&1 &
             echo $! > desktop.pid
             for i in $(seq 1 30); do python3 -c "import socket;socket.create_connection(('127.0.0.1',1717),2).close()" 2>/dev/null && break; sleep 1; done
+            set +e
             python3 scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png
+            RC=$?
             DISPLAY=:99 scrot desktop-screenshot.png || echo "desktop screenshot failed"
             cat desktop.log
-            grep -q "paired with" desktop.log
-            grep -q "ping: hello from phone" desktop.log
-            grep -q "pong received" desktop.log
-            grep -q "glassconnect-ci-hello.txt" desktop.log
+            grep -q "paired with" desktop.log || RC=1
+            grep -q "ping: hello from phone" desktop.log || RC=1
+            grep -q "pong received" desktop.log || RC=1
+            grep -q "glassconnect-ci-hello.txt" desktop.log || RC=1
             kill $(cat desktop.pid) || true
-            echo "REAL-DESKTOP PAIRING OK"
+            [ "$RC" = 0 ] && echo "REAL-DESKTOP PAIRING OK"
+            exit $RC
       - uses: actions/upload-artifact@v4
         if: always()
         with:
