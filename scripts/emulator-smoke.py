@@ -148,13 +148,23 @@ print("PASS file desktop->phone")
 # clipboard toast cover the tabs briefly — wait them out, then retry.
 time.sleep(8)
 dismiss_dialogs()
+# Swipe away the system clipboard preview toast covering the tabs.
+adb("shell", "input", "swipe", "350", "2150", "40", "2150", "200", check=False)
+time.sleep(1)
+size = adb("shell", "wm", "size", check=False)
+m = re.search(r"(\d+)x(\d+)", size)
+W, H = (int(m.group(1)), int(m.group(2))) if m else (1080, 2400)
+print("screen", W, H)
 pinged = False
-for _ in range(6):
-    if tap_text("Controls", timeout=5, exact=True):
-        time.sleep(2)
-        if tap_text("Ping", timeout=5, exact=True):
-            pinged = True; break
+for attempt in range(6):
+    print("controls attempt", attempt, "ui texts:", [t for t in texts(dump()) if t][:25], flush=True)
+    pos = find(dump(), "Controls", exact=True)
+    tap(pos if pos else (int(W * 0.3), H - 170))
+    time.sleep(2)
+    if tap_text("Ping", timeout=5, exact=True):
+        pinged = True; break
     time.sleep(3)
+screenshot(SHOT)
 assert pinged, "Controls/Ping not reachable"
 time.sleep(3)
 # Back to Devices and scroll to the log to assert probe receipts.
