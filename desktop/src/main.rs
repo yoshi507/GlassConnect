@@ -1344,6 +1344,7 @@ impl eframe::App for App {
             // shows the live paired UI; standalone docs shot at frame 90.
             let ready = self.frames >= 90 && (!auto_accept() || !self.ci_probed.is_empty());
             if ready && !self.screenshot_done {
+                self.screenshot_done = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
             }
             let shot = ctx.input(|i| i.events.iter().find_map(|e| match e {

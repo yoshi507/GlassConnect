@@ -144,10 +144,18 @@ print("Downloads/GlassConnect:", found.strip())
 assert "glassconnect-ci-hello.txt" in found, "CI probe file not received on phone"
 print("PASS file desktop->phone")
 
-# Phone -> desktop ping via Controls tab.
-assert tap_text("Controls", timeout=15), "Controls tab not found"
-time.sleep(2)
-assert tap_text("Ping", timeout=15, exact=True), "Ping button not found"
+# Phone -> desktop ping via Controls tab. Heads-up notification +
+# clipboard toast cover the tabs briefly — wait them out, then retry.
+time.sleep(8)
+dismiss_dialogs()
+pinged = False
+for _ in range(6):
+    if tap_text("Controls", timeout=5, exact=True):
+        time.sleep(2)
+        if tap_text("Ping", timeout=5, exact=True):
+            pinged = True; break
+    time.sleep(3)
+assert pinged, "Controls/Ping not reachable"
 time.sleep(3)
 # Back to Devices and scroll to the log to assert probe receipts.
 assert tap_text("Devices", timeout=15), "Devices tab not found"
