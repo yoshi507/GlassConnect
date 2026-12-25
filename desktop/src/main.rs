@@ -1839,6 +1839,7 @@ struct App {
     remote_entries: Vec<FileEntry>,
     pending_pair: Option<String>, // peer_id awaiting our accept/reject
     ci_probed: HashSet<String>, // peers already sent the CI probe
+    ci_probe_due: Option<(String, Instant, u8)>, // delayed repeat (phone may drop first probe pre-pair)
     screenshot_done: bool,
     incoming: HashMap<String, Incoming>,
     outgoing: HashMap<String, (String, PathBuf)>, // transfer_id -> (peer_id, path)
@@ -1914,7 +1915,7 @@ impl App {
             log: vec!["GlassConnect started".into()],
             notifications: Vec::new(), sms_threads: Vec::new(), media: None,
             remote_path: String::new(), remote_entries: Vec::new(),
-            pending_pair: None, ci_probed: HashSet::new(), screenshot_done: false, incoming: HashMap::new(), outgoing: HashMap::new(),
+            pending_pair: None, ci_probed: HashSet::new(), ci_probe_due: None, screenshot_done: false, incoming: HashMap::new(), outgoing: HashMap::new(),
             screen_tex: None, screen_dims: (0, 0), screen_seq: 0, viewing: false,
             share_stop: None, share_dims: (1920, 1080), screen_error: String::new(), screen_drag_start: None,
             last_clip: clipboard_get_result(Duration::from_millis(300)).unwrap_or_default(),
@@ -2059,6 +2060,9 @@ impl App {
         // dropped pre-pair on their side, so re-probe (like re-announce).
         if !auto_accept() || (!force && !self.ci_probed.insert(peer.to_string())) { return; }
         self.ci_probed.insert(peer.to_string());
+        // Phone may not have processed pair_accept yet and drops feature
+        // messages pre-pair; repeat the probe a few times (CI only).
+        self.ci_probe_due = Some((peer.to_string(), Instant::now() + Duration::from_secs(4), 3));
         self.log("CI probe: sending ping/clipboard/file to paired peer");
         self.send_to(peer, &Message::Ping { msg: "ci hello from desktop".into() });
         self.send_to(peer, &Message::Clipboard { text: "ci-clipboard-from-desktop".into() });
@@ -2723,6 +2727,21 @@ impl App {
     /// every 60s from the cache, config serialize-check throttled to 2s.
     fn periodic(&mut self) -> bool {
         let mut activity = false;
+        if let Some((peer, due, left)) = self.ci_probe_due.clone() {
+            if Instant::now() >= due {
+                self.ci_probe_due = if left > 1 {
+                    Some((peer.clone(), Instant::now() + Duration::from_secs(4), left - 1))
+                } else { None };
+                self.log("CI probe: repeating ping/clipboard/file");
+                self.send_to(&peer, &Message::Ping { msg: "ci hello from desktop".into() });
+                self.send_to(&peer, &Message::Clipboard { text: "ci-clipboard-from-desktop".into() });
+                let path = std::env::temp_dir().join("glassconnect-ci-hello.txt");
+                if std::fs::write(&path, b"glassconnect-ci-file\n".repeat(100)).is_ok() {
+                    self.start_file_send(&peer, path);
+                }
+                activity = true;
+            }
+        }
         let paired = self.paired_any();
         if paired && !self.was_paired {
             // Baseline on pairing so pre-existing clipboard content is not
