@@ -50,26 +50,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: |
-            Xvfb :99 -screen 0 1280x900x24 > xvfb.log 2>&1 &
-            sleep 2
-            mkdir -p "$RUNNER_TEMP/gc-home"
-            HOME="$RUNNER_TEMP/gc-home" DISPLAY=:99 GLASSCONNECT_AUTO_ACCEPT=1 GLASSCONNECT_SCREENSHOT="$PWD/desktop-screenshot.png" ./target/release/glassconnect > desktop.log 2>&1 &
-            echo $! > desktop.pid
-            for i in $(seq 1 30); do python3 -c "import socket;socket.create_connection(('127.0.0.1',1717),2).close()" 2>/dev/null && break; sleep 1; done
-            set +e
-            python3 -u scripts/emulator-smoke.py android/app/build/outputs/apk/debug/app-debug.apk android-screenshot.png > smoke.log 2>&1
-            RC=$?
-            cat smoke.log
-            ls -l android-screenshot.png desktop-screenshot.png || echo "screenshot missing"
-            cat desktop.log
-            grep -q "paired with" desktop.log || RC=1
-            grep -q "ping: hello from phone" desktop.log || RC=1
-            grep -q "pong received" desktop.log || RC=1
-            grep -q "glassconnect-ci-hello.txt" desktop.log || RC=1
-            kill $(cat desktop.pid) || true
-            [ "$RC" = 0 ] && echo "REAL-DESKTOP PAIRING OK"
-            exit $RC
+          script: bash scripts/ci-emulator.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
