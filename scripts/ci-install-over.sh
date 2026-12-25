@@ -7,6 +7,6 @@ echo "APK: $APK"
 adb install "$APK"
 adb install -r "$APK"
 adb shell dumpsys package com.yoshi507.glassconnect | grep -E "versionCode|versionName" | head -4
-adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionCode=4"
+adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionCode=5"
 adb shell dumpsys package com.yoshi507.glassconnect | grep -q "versionName=0.2.3"
 echo "INSTALL-OVER OK"
