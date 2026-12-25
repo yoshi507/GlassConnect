@@ -740,13 +740,16 @@ impl App {
         self.pending_pair = None;
         self.log(format!("paired with {}", c.name));
         for m in replay { self.handle_msg(ctx, peer.to_string(), m); }
-        self.ci_probe(peer);
+        self.ci_probe(peer, false);
     }
 
     /// CI probe (GLASSCONNECT_AUTO_ACCEPT=1 only): once paired, prove the
     /// real desktop->phone path with a ping, clipboard and a small file.
-    fn ci_probe(&mut self, peer: &str) {
-        if !auto_accept() || !self.ci_probed.insert(peer.to_string()) { return; }
+    fn ci_probe(&mut self, peer: &str, force: bool) {
+        // force: peer accepted after us — our first probe may have been
+        // dropped pre-pair on their side, so re-probe (like re-announce).
+        if !auto_accept() || (!force && !self.ci_probed.insert(peer.to_string())) { return; }
+        self.ci_probed.insert(peer.to_string());
         self.log("CI probe: sending ping/clipboard/file to paired peer");
         self.send_to(peer, &Message::Ping { msg: "ci hello from desktop".into() });
         self.send_to(peer, &Message::Clipboard { text: "ci-clipboard-from-desktop".into() });
@@ -969,7 +972,7 @@ impl App {
                     self.trust_peer(&c);
                     self.log(format!("paired with {}", c.name));
                     self.announce_self(&peer);
-                    self.ci_probe(&peer.clone());
+                    self.ci_probe(&peer.clone(), true);
                 }
             }
             Message::PairReject {} => self.log("pairing rejected by peer"),
