@@ -3,26 +3,43 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag, e.g. v0.2.1"
+        required: true
+        default: "v0.2.1"
+env:
+  VERSION: ${{ github.event.inputs.version || github.ref_name }}
 permissions:
   contents: write
 jobs:
   linux:
-    runs-on: ubuntu-22.04
+    # Pinned old runners: glibc 2.35 floor (Mint noble, Raspberry Pi OS bookworm/trixie).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, deb_arch: amd64, tar_arch: x86_64, elf: "x86-64", sums: SHA256SUMS-linux.txt}
+          - {runner: ubuntu-22.04-arm, deb_arch: arm64, tar_arch: aarch64, elf: "ARM aarch64", sums: SHA256SUMS-linux-arm64.txt}
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libasound2-dev
+      - run: sudo apt-get update && sudo apt-get install -y file libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libasound2-dev
       - run: cargo test --workspace
       - run: cargo build --release -p glassconnect
       - run: ./target/release/glassconnect --self-test
-      - name: glibc check
+      - name: ELF arch + glibc check (must be <= 2.35)
         run: |
-          objdump -T target/release/glassconnect | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1
+          file target/release/glassconnect
+          file target/release/glassconnect | grep -q '${{ matrix.elf }}' || { echo "wrong ELF arch" >&2; exit 1; }
           MAX=$(objdump -T target/release/glassconnect | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
-          [ "$(printf '%s\nGLIBC_2.39\n' "$MAX" | sort -V | tail -1)" = "GLIBC_2.39" ]
+          echo "Highest GLIBC symbol: $MAX"
+          [ "$(printf '%s\nGLIBC_2.35\n' "$MAX" | sort -V | tail -1)" = "GLIBC_2.35" ] || { echo "glibc floor too new: $MAX" >&2; exit 1; }
+          ldd target/release/glassconnect
       - name: Package deb + tar
         run: |
-          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
+          VERSION=${VERSION#v}
           mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications
           cp target/release/glassconnect pkg/usr/bin/
           cat > pkg/DEBIAN/control <<CTL
@@ -30,8 +47,9 @@ jobs:
           Version: ${VERSION}-1
           Section: utils
           Priority: optional
-          Architecture: amd64
+          Architecture: ${{ matrix.deb_arch }}
           Maintainer: yoshi507
+          Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libwayland-client0, libasound2, libssl3
           Description: GlassConnect desktop - phone/desktop bridge with screen both ways
           CTL
           cat > pkg/usr/share/applications/glassconnect.desktop <<DESK
@@ -41,11 +59,17 @@ jobs:
           Type=Application
           Categories=Utility;Network;
           DESK
-          dpkg-deb --build pkg "glassconnect_${VERSION}-1_amd64.deb"
-          tar -czf "GlassConnect-v${VERSION}-linux-x86_64.tar.gz" -C target/release glassconnect
-          sha256sum glassconnect_*.deb GlassConnect-*.tar.gz > SHA256SUMS-linux.txt
+          dpkg-deb --build --root-owner-group pkg "glassconnect_${VERSION}-1_${{ matrix.deb_arch }}.deb"
+          dpkg-deb -f "glassconnect_${VERSION}-1_${{ matrix.deb_arch }}.deb" Package Version Architecture Depends
+          tar -czf "GlassConnect-v${VERSION}-linux-${{ matrix.tar_arch }}.tar.gz" -C target/release glassconnect
+          sha256sum glassconnect_*.deb GlassConnect-*.tar.gz > ${{ matrix.sums }}
       - uses: actions/upload-artifact@v4
-        with: {name: linux, path: "glassconnect_*.deb\nGlassConnect-*.tar.gz\nSHA256SUMS-linux.txt"}
+        with:
+          name: linux-${{ matrix.deb_arch }}
+          path: |
+            glassconnect_*.deb
+            GlassConnect-*.tar.gz
+            SHA256SUMS-linux*.txt
   windows:
     runs-on: windows-latest
     steps:
@@ -55,7 +79,7 @@ jobs:
       - run: cargo build --release -p glassconnect
       - shell: pwsh
         run: |
-          $v = "${{ github.ref_name }}".TrimStart('v'); if ($v -eq 'main') { $v = '0.2.0' }
+          $v = $env:VERSION.TrimStart('v')
           Compress-Archive -Path target/release/glassconnect.exe -DestinationPath "GlassConnect-v$v-windows-x86_64.zip"
       - uses: actions/upload-artifact@v4
         with: {name: windows, path: "GlassConnect-*.zip"}
@@ -71,7 +95,7 @@ jobs:
           cargo build --release -p glassconnect --target aarch64-apple-darwin
           mkdir -p universal
           lipo -create target/x86_64-apple-darwin/release/glassconnect target/aarch64-apple-darwin/release/glassconnect -output universal/glassconnect
-          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
+          VERSION=${VERSION#v}
           zip -j "GlassConnect-v${VERSION}-macos-universal.zip" universal/glassconnect
           mkdir -p dmgroot/GlassConnect.app/Contents/MacOS
           cp universal/glassconnect dmgroot/GlassConnect.app/Contents/MacOS/
@@ -105,7 +129,7 @@ jobs:
         run: bash gradlew testDebugUnitTest assembleRelease --console=plain
       - name: Package APK + verify signature
         run: |
-          VERSION=${GITHUB_REF_NAME#v}; [ "$VERSION" = "main" ] && VERSION=0.2.0
+          VERSION=${VERSION#v}
           cp android/app/build/outputs/apk/release/app-release.apk "GlassConnect-v${VERSION}.apk"
           sha256sum "GlassConnect-v${VERSION}.apk" > "GlassConnect-v${VERSION}.apk.sha256"
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
@@ -116,22 +140,25 @@ jobs:
   publish:
     needs: [linux, windows, android]
     runs-on: ubuntu-22.04
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/download-artifact@v4
         with: {path: dist, merge-multiple: true}
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.VERSION }}
+          name: GlassConnect ${{ env.VERSION }}
           files: dist/*
           generate_release_notes: true
 
   macos-publish:
     needs: [macos, publish]
     runs-on: ubuntu-22.04
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/download-artifact@v4
         with: {name: macos, path: dist}
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.VERSION }}
           files: dist/*

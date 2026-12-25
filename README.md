@@ -13,7 +13,7 @@ Screen both ways:
 - Desktop views/controls the phone: desktop requests, you approve in GlassConnect and in Android's system screen-capture dialog; a notification shows while sharing and you can stop any time. Tap/swipe/back/home/recents/type from desktop needs the optional remote-control accessibility service.
 - Phone views/controls the desktop: tap/drag/type on the desktop picture in the Screen tab.
 
-Install: download `GlassConnect-v0.2.0.apk` from Releases, install it (allow install from your browser/files if Samsung prompts), open it, then connect to your computer from the Devices tab (same Wi-Fi) and accept pairing only if the 6-digit code matches on both. Grant optional permissions in the Setup tab, one feature at a time.
+Install: download `GlassConnect-v0.2.1.apk` from Releases, install it (allow install from your browser/files if Samsung prompts), open it, then connect to your computer from the Devices tab (same Wi-Fi) and accept pairing only if the 6-digit code matches on both. Grant optional permissions in the Setup tab, one feature at a time.
 
 ## Desktop (Linux / Windows / macOS)
 Rust + egui native app. Discovery (UDP multicast/broadcast + direct IP), pairing, ping, battery, clipboard sync, file send/receive, phone notifications with actions/reply, SMS view/send, media control, mousepad/keyboard remote input, presentation remote, find phone, run-command allowlist (only commands you configure), lock, phone file browsing, shared folder, autostart, per-feature toggles, diagnostics.
@@ -29,6 +29,21 @@ Screen both ways:
 - Android clipboard auto-sync is limited by Android background-clipboard rules; the explicit "Send clipboard" button is the reliable path.
 - Phone media title/artist need notification access granted; volume/play state work without.
 - Windows/macOS builds unsigned. Android APK is signed with the project's stable key.
+
+Linux desktop downloads: x86_64 (`glassconnect_0.2.1-1_amd64.deb` /
+`GlassConnect-v0.2.1-linux-x86_64.tar.gz`) and arm64 for Raspberry Pi 3/4/5
+on 64-bit Raspberry Pi OS (`glassconnect_0.2.1-1_arm64.deb` /
+`GlassConnect-v0.2.1-linux-aarch64.tar.gz`, glibc ≤ 2.35):
+
+```bash
+curl -LO https://github.com/yoshi507/GlassConnect/releases/download/v0.2.1/glassconnect_0.2.1-1_arm64.deb
+sudo apt install ./glassconnect_0.2.1-1_arm64.deb
+glassconnect
+```
+
+Note: desktop screen sharing on Linux captures X11; Raspberry Pi OS
+defaults to Wayland, where capture shows an honest error (pairing, files,
+clipboard, notifications, SMS, media and remote input still work).
 
 ## Build
 Desktop:
