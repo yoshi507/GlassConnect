@@ -604,6 +604,7 @@ struct App {
     remote_entries: Vec<FileEntry>,
     pending_pair: Option<String>, // peer_id awaiting our accept/reject
     ci_probed: HashSet<String>, // peers already sent the CI probe
+    screenshot_done: bool,
     incoming: HashMap<String, Incoming>,
     outgoing: HashMap<String, (String, PathBuf)>, // transfer_id -> (peer_id, path)
     screen_tex: Option<egui::TextureHandle>,
@@ -663,7 +664,7 @@ impl App {
             log: vec!["GlassConnect started".into()],
             notifications: Vec::new(), sms_threads: Vec::new(), media: None,
             remote_path: String::new(), remote_entries: Vec::new(),
-            pending_pair: None, ci_probed: HashSet::new(), incoming: HashMap::new(), outgoing: HashMap::new(),
+            pending_pair: None, ci_probed: HashSet::new(), screenshot_done: false, incoming: HashMap::new(), outgoing: HashMap::new(),
             screen_tex: None, screen_dims: (0, 0), screen_seq: 0, viewing: false,
             share_stop: None, share_dims: (1920, 1080), screen_error: String::new(), screen_drag_start: None,
             last_clip: clipboard_get().unwrap_or_default(),
@@ -1339,7 +1340,10 @@ impl eframe::App for App {
 
         // Screenshot hook for docs/CI: GLASSCONNECT_SCREENSHOT=/path.png
         if let Ok(path) = std::env::var("GLASSCONNECT_SCREENSHOT") {
-            if self.frames == 90 {
+            // In CI auto-accept mode wait until paired+probed so the shot
+            // shows the live paired UI; standalone docs shot at frame 90.
+            let ready = self.frames >= 90 && (!auto_accept() || !self.ci_probed.is_empty());
+            if ready && !self.screenshot_done {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
             }
             let shot = ctx.input(|i| i.events.iter().find_map(|e| match e {
@@ -1351,8 +1355,12 @@ impl eframe::App for App {
                 let raw: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
                 if let Some(buf) = image::RgbaImage::from_raw(w, h, raw) {
                     let _ = buf.save(&path);
+                    self.log(format!("screenshot saved to {path}"));
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.screenshot_done = true;
+                if !auto_accept() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
 

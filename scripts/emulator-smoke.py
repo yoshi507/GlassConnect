@@ -110,7 +110,8 @@ tap(positions[-1]); print("tapped Connect", positions[-1], flush=True)
 # Pairing: desktop auto-accepts (CI hook); phone may still show its dialog
 # first — accept it if it appears, until the device shows Paired.
 paired = False
-end = time.time() + 90
+end = time.time() + 120
+last_connect_tap = 0
 while time.time() < end:
     xml = dump()
     ts = texts(xml)
@@ -120,6 +121,12 @@ while time.time() < end:
     pos = find(dump(), "Codes match")
     if pos:
         tap(pos); print("tapped Codes match — pair", flush=True)
+    elif time.time() - last_connect_tap > 12:
+        # If the first Connect tap missed (keyboard/layout shift), retry it.
+        cpos = find(dump(), "Connect", exact=True)
+        if cpos:
+            tap(cpos); last_connect_tap = time.time()
+            print("tapped Connect (retry)", cpos, flush=True)
     time.sleep(2)
 screenshot(SHOT)
 assert paired, "phone never reached Paired state"
