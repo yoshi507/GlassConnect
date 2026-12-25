@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.3 — 2026-12-25
+- Controls actually report back: every phone↔desktop action (lock,
+  clipboard, share text/URL, media, mousepad/type, find/stop ringing,
+  presentation, run-command, ping) now returns an `action_result` ack
+  shown as a toast on the phone / last-result on desktop. Failures name
+  the reason instead of silently doing nothing; feature-off is a fail
+  ack, not a silent drop.
+- Pi OS Wayland handlers: lock via loginctl/ScreenSaver/screensaver
+  fallbacks (checked exit codes), clipboard via wl-copy/wl-paste,
+  share URL via checked xdg-open, media via playerctl/wpctl/pactl,
+  mousepad/keyboard via ydotool/wtype with enigo X11 fallback. Setup:
+  `sudo apt install ydotool wtype wl-clipboard playerctl` and
+  `sudo systemctl enable --now ydotool` (input group if needed).
+- Desktop perf: event-driven repaint (no 250ms loop), cached battery,
+  throttled config/clipboard polling, capped deduped log, coalesced
+  mousepad moves, control actions on a worker thread. Idle near zero.
+- Android versionCode 5 / 0.2.3, same signing, installs over v0.2.2.
+
 ## v0.2.2 — 2026-12-25
 - Pairing-loop fix (Pi 5 + phone): asymmetric trust no longer deadlocks.
   Either side sends `pair_request` once per connection; pre-pair feature

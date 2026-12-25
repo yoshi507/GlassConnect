@@ -8,7 +8,9 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -93,16 +95,33 @@ class MainActivity : ComponentActivity() {
         else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
         Thread {
             repeat(20) { if (NetService.instance != null) return@repeat; Thread.sleep(250) }
-            val svc = NetService.instance ?: return@Thread
-            val peer = AppState.flow.value.selectedId ?: return@Thread
+            val svc = NetService.instance
+            val peer = AppState.flow.value.selectedId
+            if (svc == null || peer == null) {
+                AppState.log("share not sent — no paired device selected")
+                runOnUiThread {
+                    Toast.makeText(this,
+                        "✗ share: no paired device selected — not sent",
+                        Toast.LENGTH_LONG).show()
+                }
+                return@Thread
+            }
             when {
-                stream != null -> svc.sendFile(peer, stream)
+                stream != null -> svc.sendFile(peer, stream, feedback = true)
                 !text.isNullOrEmpty() && (text.startsWith("http://") || text.startsWith("https://")) ->
-                    svc.send(peer, msg("share_url", "url" to text))
-                !text.isNullOrEmpty() -> svc.send(peer, msg("share_text", "text" to text))
+                    svc.sendWithFeedback(peer, msg("share_url", "url" to text), "share URL")
+                !text.isNullOrEmpty() ->
+                    svc.sendWithFeedback(peer, msg("share_text", "text" to text), "share text")
+                else -> svc.toast("✗ share: nothing to share", long = true)
             }
         }.start()
     }
+}
+
+/** Immediate UI feedback when there is no service to toast through. */
+fun toastUi(context: android.content.Context, text: String, long: Boolean = false) {
+    Toast.makeText(context, text,
+        if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
 }
 
 // ------------------------------------------------------------------ theme
@@ -126,7 +145,7 @@ fun GlassApp() {
     val selected = state.devices.firstOrNull { it.id == state.selectedId }
     val version = remember {
         try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-        catch (_: Exception) { null } ?: "0.2.2"
+        catch (_: Exception) { null } ?: "0.2.3"
     }
     val tabs = listOf("Devices" to "◉", "Controls" to "✦", "Screen" to "▣",
         "More" to "☰", "Setup" to "⚙")
@@ -475,14 +494,30 @@ fun DevicesTab(state: UiState, store: Store) {
 @Composable
 fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
     val svc = NetService.instance
+    val context = LocalContext.current
     var shareText by rememberSaveable { mutableStateOf("") }
     var shareUrl by rememberSaveable { mutableStateOf("") }
     var typeText by rememberSaveable { mutableStateOf("") }
     val peer = selected?.id ?: ""
     val enabled = selected?.paired == true
+    // Every discrete button: "Sent — waiting for desktop…" now, then the
+    // desktop's action_result ack toast. No silent no-ops.
+    fun act(label: String, json: org.json.JSONObject) {
+        val s = NetService.instance
+        if (s == null) toastUi(context,
+            "✗ $label: GlassConnect service is not running", long = true)
+        else s.sendWithFeedback(peer, json, label)
+    }
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && selected != null) svc?.sendFile(selected.id, uri)
+        when {
+            uri == null -> toastUi(context, "✗ file: no file chosen")
+            selected == null -> toastUi(context,
+                "✗ file: no device selected — not sent", long = true)
+            svc == null -> toastUi(context,
+                "✗ file: GlassConnect service is not running", long = true)
+            else -> svc.sendFile(selected.id, uri, feedback = true)
+        }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(vertical = 8.dp)) {
@@ -493,26 +528,42 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                 Text("Media: ${state.media}", fontSize = 13.sp, color = Muted)
             ActionGrid(listOf(
                 ActionItem("Ping", enabled) {
-                    svc?.send(peer, msg("ping", "msg" to "hello from phone")) },
+                    act("ping", msg("ping", "msg" to "hello from phone")) },
                 ActionItem("Find desktop", enabled) {
-                    svc?.send(peer, msg("find_phone", "ring" to true)) },
-                ActionItem("Stop ringing", enabled) {
-                    svc?.send(peer, msg("find_phone", "ring" to false)) },
-                ActionItem("Lock desktop", enabled) { svc?.send(peer, msg("lock")) },
+                    act("find desktop", msg("find_phone", "ring" to true)) },
+                ActionItem("Stop desktop ringing", enabled) {
+                    act("stop desktop ringing", msg("find_phone", "ring" to false)) },
+                ActionItem("Lock desktop", enabled) { act("lock desktop", msg("lock")) },
                 ActionItem("Send clipboard", enabled) {
                     val t = svc?.clipboardText()
-                    if (t.isNullOrEmpty()) AppState.log("clipboard is empty")
-                    else svc?.send(peer, msg("clipboard", "text" to t))
+                    when {
+                        svc == null -> toastUi(context,
+                            "✗ clipboard: GlassConnect service is not running", long = true)
+                        t.isNullOrEmpty() -> {
+                            AppState.log("clipboard is empty — nothing sent")
+                            toastUi(context, "✗ clipboard: phone clipboard is empty",
+                                long = true)
+                        }
+                        else -> act("clipboard", msg("clipboard", "text" to t))
+                    }
                 },
                 ActionItem("Send file…", enabled) { filePicker.launch("*/*") },
-                ActionItem("Stop phone ringing") { svc?.stopRinging() },
+                ActionItem("Stop phone ringing") {
+                    val s = NetService.instance
+                    when {
+                        s == null -> toastUi(context,
+                            "✗ stop phone ringing: service is not running", long = true)
+                        s.stopRinging() -> toastUi(context, "✓ Phone ringing stopped")
+                        else -> toastUi(context, "Phone wasn't ringing")
+                    }
+                },
             ))
         }
         SectionCard("Share to desktop") {
             OutlinedTextField(shareText, { shareText = it }, label = { Text("Share text") },
                 enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
-            Button(onClick = { svc?.send(peer, msg("share_text", "text" to shareText)) },
+            Button(onClick = { act("share text", msg("share_text", "text" to shareText)) },
                 enabled = enabled && shareText.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Send text") }
             Spacer(Modifier.height(12.dp))
@@ -520,21 +571,21 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                 label = { Text("Share URL (opens on desktop)") },
                 enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
-            Button(onClick = { svc?.send(peer, msg("share_url", "url" to shareUrl)) },
+            Button(onClick = { act("share URL", msg("share_url", "url" to shareUrl)) },
                 enabled = enabled && shareUrl.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Send URL") }
         }
         SectionCard("Desktop media") {
             ActionGrid(listOf(
-                ActionItem("⏮ Prev", enabled) { svc?.send(peer, msg("media_control",
+                ActionItem("⏮ Prev", enabled) { act("media prev", msg("media_control",
                     "action" to "prev", "value" to 0)) },
-                ActionItem("⏯ Play / Pause", enabled) { svc?.send(peer, msg("media_control",
-                    "action" to "play_pause", "value" to 0)) },
-                ActionItem("⏭ Next", enabled) { svc?.send(peer, msg("media_control",
+                ActionItem("⏯ Play / Pause", enabled) { act("media play/pause",
+                    msg("media_control", "action" to "play_pause", "value" to 0)) },
+                ActionItem("⏭ Next", enabled) { act("media next", msg("media_control",
                     "action" to "next", "value" to 0)) },
-                ActionItem("Volume −", enabled) { svc?.send(peer, msg("media_control",
+                ActionItem("Volume −", enabled) { act("volume down", msg("media_control",
                     "action" to "volume_down", "value" to 0)) },
-                ActionItem("Volume +", enabled) { svc?.send(peer, msg("media_control",
+                ActionItem("Volume +", enabled) { act("volume up", msg("media_control",
                     "action" to "volume_up", "value" to 0)) },
             ))
         }
@@ -543,24 +594,51 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                  else "Pair a device to use the mousepad.",
                 fontSize = 13.sp, color = Muted)
             Spacer(Modifier.height(8.dp))
+            // Coalesce drag samples to ~30 mouse_move/s (accumulating
+            // dx/dy) instead of an encrypted frame per touch sample;
+            // flush the remainder on drag end so no movement is lost.
+            val dragCoalescer = remember(peer) { DragCoalescer() }
+            fun sendMove(dx: Double, dy: Double) {
+                NetService.instance?.send(peer, msg("remote_input",
+                    "kind" to "mouse_move", "x" to 0.0, "y" to 0.0,
+                    "dx" to dx * 2.0, "dy" to dy * 2.0,
+                    "button" to "", "key" to "", "text" to ""))
+            }
             Box(Modifier.fillMaxWidth().height(180.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF1E293B))
                 .alpha(if (enabled) 1f else 0.4f)
                 .then(if (!enabled) Modifier else Modifier
                     .pointerInput(peer) {
-                        detectDragGestures { change, drag ->
+                        detectDragGestures(
+                            onDragEnd = {
+                                dragCoalescer.flush(SystemClock.uptimeMillis())
+                                    ?.let { (dx, dy) -> sendMove(dx, dy) }
+                            },
+                            onDragCancel = {
+                                dragCoalescer.flush(SystemClock.uptimeMillis())
+                                    ?.let { (dx, dy) -> sendMove(dx, dy) }
+                            },
+                        ) { change, drag ->
                             change.consume()
-                            svc?.send(peer, msg("remote_input", "kind" to "mouse_move",
-                                "x" to 0.0, "y" to 0.0, "dx" to drag.x * 2.0,
-                                "dy" to drag.y * 2.0, "button" to "", "key" to "", "text" to ""))
+                            dragCoalescer.add(drag.x.toDouble(), drag.y.toDouble(),
+                                SystemClock.uptimeMillis())
+                                ?.let { (dx, dy) -> sendMove(dx, dy) }
                         }
                     }
                     .pointerInput(peer) {
                         detectTapGestures {
-                            svc?.send(peer, msg("remote_input", "kind" to "mouse_click",
+                            // Flush any pending move first so the click
+                            // lands where the pointer actually is.
+                            dragCoalescer.flush(SystemClock.uptimeMillis())
+                                ?.let { (dx, dy) -> sendMove(dx, dy) }
+                            NetService.instance?.send(peer, msg("remote_input",
+                                "kind" to "mouse_click",
                                 "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
                                 "button" to "left", "key" to "", "text" to ""))
+                                ?: toastUi(context,
+                                    "✗ mousepad click: service is not running",
+                                    long = true)
                         }
                     }))
             Spacer(Modifier.height(10.dp))
@@ -569,15 +647,15 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             ActionGrid(listOf(
                 ActionItem("Type", enabled && typeText.isNotEmpty()) {
-                    svc?.send(peer, msg("remote_input", "kind" to "text",
+                    act("type on desktop", msg("remote_input", "kind" to "text",
                         "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
                         "button" to "", "key" to "", "text" to typeText)) },
                 ActionItem("Enter", enabled) {
-                    svc?.send(peer, msg("remote_input", "kind" to "key",
+                    act("enter key", msg("remote_input", "kind" to "key",
                         "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
                         "button" to "", "key" to "enter", "text" to "")) },
                 ActionItem("Backspace", enabled) {
-                    svc?.send(peer, msg("remote_input", "kind" to "key",
+                    act("backspace key", msg("remote_input", "kind" to "key",
                         "x" to 0.0, "y" to 0.0, "dx" to 0.0, "dy" to 0.0,
                         "button" to "", "key" to "backspace", "text" to "")) },
             ))
@@ -585,14 +663,15 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
         SectionCard("Presentation remote") {
             ActionGrid(listOf("Start", "Prev", "Next", "Blank", "Stop").map { label ->
                 ActionItem(label, enabled) {
-                    svc?.send(peer, msg("presentation", "action" to label.lowercase())) }
+                    act("presentation ${label.lowercase()}",
+                        msg("presentation", "action" to label.lowercase())) }
             })
         }
         if (paired && selected != null && selected.commandNames.isNotEmpty()) {
             SectionCard("Run on desktop (its allowlist)") {
                 ActionGrid(selected.commandNames.map { name ->
                     ActionItem(name, enabled) {
-                        svc?.send(peer, msg("run_command", "name" to name)) }
+                        act("run $name", msg("run_command", "name" to name)) }
                 })
             }
         }
@@ -612,9 +691,16 @@ fun ControlsTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
 @Composable
 fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
     val svc = NetService.instance
+    val context = LocalContext.current
     var typeText by rememberSaveable { mutableStateOf("") }
     val peer = selected?.id ?: ""
     val enabled = selected?.paired == true
+    fun act(label: String, json: org.json.JSONObject) {
+        val s = NetService.instance
+        if (s == null) toastUi(context,
+            "✗ $label: GlassConnect service is not running", long = true)
+        else s.sendWithFeedback(peer, json, label)
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(vertical = 8.dp)) {
         if (state.pendingScreenPeer != null && !state.sharingPhone) ScreenConsentCard()
@@ -624,12 +710,20 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                 "allow screen sharing in its Settings.", fontSize = 13.sp, color = Muted)
             Spacer(Modifier.height(10.dp))
             if (!state.viewingDesktop) {
-                Button(onClick = { svc?.viewDesktop(peer, true) }, enabled = enabled,
+                Button(onClick = {
+                    if (svc == null) toastUi(context,
+                        "✗ view desktop screen: service is not running", long = true)
+                    else svc.viewDesktop(peer, true)
+                }, enabled = enabled,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     Text("View desktop screen")
                 }
             } else {
-                OutlinedButton(onClick = { svc?.viewDesktop(peer, false) },
+                OutlinedButton(onClick = {
+                    if (svc == null) toastUi(context,
+                        "✗ stop viewing: service is not running", long = true)
+                    else svc.viewDesktop(peer, false)
+                },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     Text("Stop viewing")
                 }
@@ -655,7 +749,7 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                         .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat())
                         .pointerInput(peer) {
                             detectTapGestures { offset ->
-                                svc?.send(peer, msg("screen_input", "kind" to "tap",
+                                NetService.instance?.send(peer, msg("screen_input", "kind" to "tap",
                                     "x" to (offset.x / size.width).toDouble(),
                                     "y" to (offset.y / size.height).toDouble(),
                                     "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
@@ -665,7 +759,7 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                             detectDragGestures(
                                 onDrag = { change, _ ->
                                     change.consume()
-                                    svc?.send(peer, msg("screen_input", "kind" to "swipe",
+                                    NetService.instance?.send(peer, msg("screen_input", "kind" to "swipe",
                                         "x" to (change.position.x / size.width).toDouble(),
                                         "y" to (change.position.y / size.height).toDouble(),
                                         "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
@@ -679,15 +773,15 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 ActionGrid(listOf(
                     ActionItem("Type", enabled && typeText.isNotEmpty()) {
-                        svc?.send(peer, msg("screen_input", "kind" to "text",
+                        act("type on desktop", msg("screen_input", "kind" to "text",
                             "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
                             "text" to typeText, "key" to "")) },
                     ActionItem("Enter", enabled) {
-                        svc?.send(peer, msg("screen_input", "kind" to "key",
+                        act("enter key", msg("screen_input", "kind" to "key",
                             "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
                             "text" to "", "key" to "enter")) },
                     ActionItem("Esc", enabled) {
-                        svc?.send(peer, msg("screen_input", "kind" to "back",
+                        act("esc/back", msg("screen_input", "kind" to "back",
                             "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
                             "text" to "", "key" to "")) },
                 ))
@@ -702,7 +796,11 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
             if (state.sharingPhone) {
                 Text("● Sharing now — the desktop can see this screen.", color = Red)
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = { svc?.stopPhoneShare() },
+                Button(onClick = {
+                    if (svc == null) toastUi(context,
+                        "✗ stop sharing: service is not running", long = true)
+                    else { svc.stopPhoneShare(); toastUi(context, "✓ Phone screen sharing stopped") }
+                },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                     Text("Stop sharing")
                 }
@@ -718,11 +816,18 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
 @Composable
 fun MoreTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
     val svc = NetService.instance
+    val context = LocalContext.current
     var smsAddress by rememberSaveable { mutableStateOf("") }
     var smsBody by rememberSaveable { mutableStateOf("") }
     var path by rememberSaveable { mutableStateOf("") }
     val peer = selected?.id ?: ""
     val enabled = selected?.paired == true
+    fun act(label: String, json: org.json.JSONObject) {
+        val s = NetService.instance
+        if (s == null) toastUi(context,
+            "✗ $label: GlassConnect service is not running", long = true)
+        else s.sendWithFeedback(peer, json, label)
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
         .padding(vertical = 8.dp)) {
         PairedGate(selected, goDevices)
@@ -736,12 +841,12 @@ fun MoreTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             ActionGrid(listOf(
                 ActionItem("List files", enabled) {
-                    svc?.send(peer, msg("files_list_request", "path" to path)) },
+                    act("list desktop files", msg("files_list_request", "path" to path)) },
                 ActionItem("⬆ Up", enabled && state.remotePath.isNotEmpty() &&
                     state.remotePath != "/") {
                     val parent = state.remotePath.trimEnd('/').substringBeforeLast('/', "")
                     path = parent
-                    svc?.send(peer, msg("files_list_request", "path" to parent)) },
+                    act("list desktop files", msg("files_list_request", "path" to parent)) },
             ))
             if (enabled && state.remoteEntries.isEmpty()) {
                 Spacer(Modifier.height(8.dp))
@@ -757,11 +862,11 @@ fun MoreTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                     Spacer(Modifier.size(8.dp))
                     if (e.isDir) OutlinedButton(onClick = {
                         val full = joinPath(state.remotePath, e.name); path = full
-                        svc?.send(peer, msg("files_list_request", "path" to full))
+                        act("open folder", msg("files_list_request", "path" to full))
                     }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
                         Text("Open")
                     } else OutlinedButton(onClick = {
-                        svc?.send(peer, msg("files_download",
+                        act("download ${e.name}", msg("files_download",
                             "path" to joinPath(state.remotePath, e.name)))
                     }, enabled = enabled, modifier = Modifier.heightIn(min = 44.dp)) {
                         Text("Download")
@@ -781,7 +886,17 @@ fun MoreTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
             OutlinedTextField(smsBody, { smsBody = it }, label = { Text("Message") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(8.dp))
-            Button(onClick = { svc?.sendSms(smsAddress, smsBody) },
+            Button(onClick = {
+                val s = NetService.instance
+                if (s == null) toastUi(context,
+                    "✗ SMS: GlassConnect service is not running", long = true)
+                else {
+                    val outcome = s.sendSms(smsAddress, smsBody)
+                    toastUi(context,
+                        "${if (outcome.ok) "✓" else "✗"} sms: ${outcome.message}",
+                        long = !outcome.ok)
+                }
+            },
                 enabled = smsAddress.isNotBlank() && smsBody.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                 Text("Send SMS from this phone")
@@ -915,7 +1030,7 @@ fun SetupTab(state: UiState, store: Store) {
         SectionCard("Diagnostics") {
             val version = remember {
                 try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-                catch (_: Exception) { null } ?: "0.2.2"
+                catch (_: Exception) { null } ?: "0.2.3"
             }
             Text("GlassConnect v$version · id ${store.deviceId.take(8)}… · " +
                 "trusted ${store.trusted().size} · " +

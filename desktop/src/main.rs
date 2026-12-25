@@ -6,10 +6,10 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use eframe::egui;
 use glass_protocol::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +22,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// phone pairs against the REAL desktop binary. Never set this in normal
 /// use — it skips the 6-digit code confirmation.
 fn auto_accept() -> bool {
-    std::env::var("GLASSCONNECT_AUTO_ACCEPT").map(|v| v == "1").unwrap_or(false)
+    // Cached: this was an env lookup on every frame and every log line.
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("GLASSCONNECT_AUTO_ACCEPT").map(|v| v == "1").unwrap_or(false)
+    })
 }
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -159,6 +163,26 @@ enum Event {
     ConnectFailed(String, String), // addr, why
     Log(String),
     ScreenError(String),
+    /// Control worker set the local clipboard; update the sync baseline so
+    /// the clipboard poll does not echo it straight back to the peer.
+    ClipboardSet(String),
+}
+
+/// Event sender that wakes egui on every event, so the UI is event-driven
+/// instead of repainting on a 250ms timer whether anything happened or not.
+#[derive(Clone)]
+struct EventTx {
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+impl EventTx {
+    fn send(&self, ev: Event) -> std::result::Result<(), mpsc::SendError<Event>> {
+        let r = self.tx.send(ev);
+        if r.is_ok() {
+            self.ctx.request_repaint();
+        }
+        r
+    }
 }
 
 struct NetCtx {
@@ -166,7 +190,7 @@ struct NetCtx {
     id: String,
     name: String,
     trusted: Arc<Mutex<TrustedStore>>,
-    tx: mpsc::Sender<Event>,
+    tx: EventTx,
 }
 
 fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
@@ -244,7 +268,7 @@ fn handle_conn(mut stream: TcpStream, initiator: bool, ctx: NetCtx) {
     }
 }
 
-fn start_network(cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: mpsc::Sender<Event>) {
+fn start_network(cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: EventTx) {
     let ident = cfg.identity();
     // TCP server
     {
@@ -285,6 +309,10 @@ fn start_network(cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: mpsc::Send
             let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
             let payload = serde_json::to_vec(&announce).unwrap_or_default();
             let mut last = Instant::now() - Duration::from_secs(10);
+            // Dedupe discovery wakeups: peers announce every 5s, but the UI
+            // only needs to hear about a peer when something changed (or
+            // every 10s to keep its online/last-seen state fresh).
+            let mut last_sent: HashMap<String, (SocketAddr, String, Instant)> = HashMap::new();
             let mut buf = [0u8; 4096];
             loop {
                 if last.elapsed() >= Duration::from_secs(5) {
@@ -296,7 +324,21 @@ fn start_network(cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: mpsc::Send
                     Ok((n, addr)) => {
                         if let Ok(a) = serde_json::from_slice::<Announce>(&buf[..n]) {
                             if a.glass == 1 && a.id != announce.id {
-                                let _ = tx2.send(Event::Discovered(a, addr));
+                                let changed = match last_sent.get(&a.id) {
+                                    Some((prev_addr, prev_name, at)) => {
+                                        *prev_addr != addr
+                                            || *prev_name != a.name
+                                            || at.elapsed() >= Duration::from_secs(10)
+                                    }
+                                    None => true,
+                                };
+                                if changed {
+                                    last_sent.insert(
+                                        a.id.clone(),
+                                        (addr, a.name.clone(), Instant::now()),
+                                    );
+                                    let _ = tx2.send(Event::Discovered(a, addr));
+                                }
                             }
                         }
                     }
@@ -308,7 +350,7 @@ fn start_network(cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: mpsc::Send
 }
 fn ident_clone(ctx: &NetCtx) -> Identity { ctx.ident.clone() }
 
-fn connect_to(addr: SocketAddr, cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: mpsc::Sender<Event>) {
+fn connect_to(addr: SocketAddr, cfg: &Config, trusted: Arc<Mutex<TrustedStore>>, tx: EventTx) {
     let ctx = NetCtx { ident: cfg.identity(), id: cfg.id.clone(), name: cfg.name.clone(), trusted, tx: tx.clone() };
     std::thread::spawn(move || {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
@@ -340,60 +382,465 @@ fn battery_status() -> Option<(i32, bool)> {
     { None } // unknown on Windows/macOS (shown honestly in UI)
 }
 
-fn lock_desktop() -> std::result::Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let mut cmd = { let mut c = std::process::Command::new("loginctl"); c.arg("lock-session"); c };
-    #[cfg(target_os = "windows")]
-    let mut cmd = { let mut c = std::process::Command::new("rundll32"); c.arg("user32.dll,LockWorkStation"); c };
-    #[cfg(target_os = "macos")]
-    let mut cmd = { let mut c = std::process::Command::new("pmset"); c.arg("displaysleepnow"); c };
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+/// One external command: program + args. Command *builders* below are pure
+/// functions returning these so dispatch logic is unit-testable without
+/// touching the real desktop.
+type CmdSpec = Vec<String>;
+fn spec(parts: &[&str]) -> CmdSpec {
+    parts.iter().map(|s| s.to_string()).collect()
 }
-
-fn which(prog: &str) -> bool {
-    std::env::var_os("PATH").map(|paths| {
-        std::env::split_paths(&paths).any(|p| p.join(prog).exists())
-    }).unwrap_or(false)
-}
-
-fn media_control(action: &str, value: i32) -> std::result::Result<(), String> {
-    // Linux: playerctl (MPRIS) if present; else enigo media keys (all OSes).
-    if cfg!(target_os = "linux") && which("playerctl") {
-        let args: Vec<String> = match action {
-            "play_pause" => vec!["play-pause".into()],
-            "next" => vec!["next".into()],
-            "prev" => vec!["previous".into()],
-            "volume_up" => vec!["volume".into(), "0.05+".into()],
-            "volume_down" => vec!["volume".into(), "0.05-".into()],
-            "set_volume" => vec!["volume".into(), format!("{:.2}", value.clamp(0, 100) as f32 / 100.0)],
-            _ => return Err(format!("unknown media action {action}")),
-        };
-        return std::process::Command::new("playerctl").args(&args).spawn()
-            .map(|_| ()).map_err(|e| e.to_string());
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
     }
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("{e:?}"))?;
-    let key = match action {
-        "play_pause" => Key::MediaPlayPause,
-        "next" => Key::MediaNextTrack,
-        "prev" => Key::MediaPrevTrack,
-        "volume_up" => Key::VolumeUp,
-        "volume_down" => Key::VolumeDown,
-        "set_volume" => return Err("set_volume needs playerctl on Linux; use volume_up/down".into()),
+}
+fn stderr_suffix(stderr: &str) -> String {
+    let t = stderr.trim();
+    if t.is_empty() { String::new() } else { format!(": {}", truncate(t, 300)) }
+}
+fn spawn_reader<R: std::io::Read + Send + 'static>(
+    r: Option<R>,
+) -> Option<mpsc::Receiver<String>> {
+    r.map(|mut r| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = r.read_to_string(&mut s);
+            let _ = tx.send(s);
+        });
+        rx
+    })
+}
+fn join_reader(h: Option<mpsc::Receiver<String>>) -> String {
+    h.and_then(|rx| rx.recv().ok()).unwrap_or_default()
+}
+/// Timed join: a grandchild process can inherit the pipe and hold it open
+/// long after the child we spawned exits or is killed (e.g. `sh -c sleep`),
+/// so an unbounded join here would hang the caller.
+fn join_reader_timeout(h: Option<mpsc::Receiver<String>>, timeout: Duration) -> String {
+    h.and_then(|rx| rx.recv_timeout(timeout).ok()).unwrap_or_default()
+}
+fn spawn_piped(spec: &[String]) -> std::result::Result<std::process::Child, String> {
+    if spec.is_empty() {
+        return Err("empty command".into());
+    }
+    std::process::Command::new(&spec[0])
+        .args(&spec[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{} not found (not installed?)", spec[0])
+            } else {
+                format!("could not start {}: {e}", spec[0])
+            }
+        })
+}
+
+/// Spawn, wait up to `timeout`, check the exit status. The old code spawned
+/// and hoped: a missing/failing helper (loginctl, playerctl, xdg-open…)
+/// looked exactly like success, so the phone showed nothing and nothing
+/// happened. Errors carry the program's stderr.
+fn run_checked(spec: &[String], timeout: Duration) -> std::result::Result<String, String> {
+    let mut child = spawn_piped(spec)?;
+    let out_reader = spawn_reader(child.stdout.take());
+    let err_reader = spawn_reader(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = join_reader_timeout(out_reader, Duration::from_millis(200));
+                let stderr = join_reader_timeout(err_reader, Duration::from_millis(200));
+                if status.success() {
+                    return Ok(stdout);
+                }
+                return Err(format!(
+                    "{} exited with {}{}",
+                    spec.join(" "),
+                    status,
+                    stderr_suffix(&stderr)
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_reader_timeout(out_reader, Duration::from_millis(50));
+                    let stderr = join_reader_timeout(err_reader, Duration::from_millis(50));
+                    return Err(format!(
+                        "{} timed out after {:.1}s{}",
+                        spec.join(" "),
+                        timeout.as_secs_f32(),
+                        stderr_suffix(&stderr)
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(format!("waiting for {} failed: {e}", spec[0])),
+        }
+    }
+}
+
+/// Spawn and watch briefly: an immediate non-zero exit is an error (with
+/// stderr), but a process still running after `grace` counts as started and
+/// is left alone — lockers (swaylock), xdg-open and user commands are
+/// supposed to keep running, and killing them on a timeout would undo the
+/// action. A waiter thread logs a later failure exit.
+fn spawn_brief(
+    spec: &[String],
+    grace: Duration,
+    log: Option<(EventTx, String)>,
+) -> std::result::Result<String, String> {
+    let mut child = spawn_piped(spec)?;
+    let out_reader = spawn_reader(child.stdout.take());
+    let err_reader = spawn_reader(child.stderr.take());
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = join_reader_timeout(out_reader, Duration::from_millis(200));
+                let stderr = join_reader_timeout(err_reader, Duration::from_millis(200));
+                if status.success() {
+                    return Ok(format!("{} finished", spec[0]));
+                }
+                return Err(format!(
+                    "{} exited with {}{}",
+                    spec.join(" "),
+                    status,
+                    stderr_suffix(&stderr)
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let label = log
+                        .as_ref()
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| spec.join(" "));
+                    std::thread::spawn(move || {
+                        let status = child.wait();
+                        let _ = join_reader(out_reader);
+                        let stderr = join_reader(err_reader);
+                        if let Ok(status) = status {
+                            if !status.success() {
+                                if let Some((tx, _)) = log {
+                                    let _ = tx.send(Event::Log(format!(
+                                        "{label} exited with {}{}",
+                                        status,
+                                        stderr_suffix(&stderr)
+                                    )));
+                                }
+                            }
+                        }
+                    });
+                    return Ok(format!("{} started", spec[0]));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(format!("waiting for {} failed: {e}", spec[0])),
+        }
+    }
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+fn find_in_path(prog: &str, paths: impl Iterator<Item = PathBuf>) -> bool {
+    if prog.contains('/') {
+        return is_executable(Path::new(prog));
+    }
+    paths.into_iter().any(|p| is_executable(&p.join(prog)))
+}
+
+/// Tool detection, cached: a found tool is remembered, a missing one is
+/// rechecked after 30s so installing it (as our error messages suggest)
+/// starts working without restarting GlassConnect.
+fn which(prog: &str) -> bool {
+    static CACHE: Mutex<Option<HashMap<String, (bool, Instant)>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some((found, at)) = map.get(prog) {
+        if *found || at.elapsed() < Duration::from_secs(30) {
+            return *found;
+        }
+    }
+    let paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let found = find_in_path(prog, paths.into_iter());
+    map.insert(prog.to_string(), (found, Instant::now()));
+    found
+}
+
+fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+const INPUT_SETUP_HINT: &str = "setup: sudo apt install ydotool wtype wl-clipboard playerctl; \
+    sudo systemctl enable --now ydotool (or run ydotoold and add your user to the input group: \
+    sudo usermod -aG input $USER, then log out and back in)";
+
+// ------------------------------------------------------------------ lock
+/// Linux lock attempts in order: (command, stays_running). loginctl first
+/// (works on Pi OS Wayland/labwc and most systemd desktops), then the
+/// freedesktop ScreenSaver D-Bus interface, xdg-screensaver, the desktop
+/// screensaver commands, and finally standalone lockers — those stay
+/// running until unlock, so they are spawn-checked, never waited on.
+fn lock_candidates(session_id: Option<&str>) -> Vec<(CmdSpec, bool)> {
+    let mut v: Vec<(CmdSpec, bool)> = Vec::new();
+    let mut first = spec(&["loginctl", "lock-session"]);
+    if let Some(id) = session_id.filter(|s| !s.is_empty()) {
+        first.push(id.to_string());
+    }
+    v.push((first, false));
+    v.push((spec(&["loginctl", "lock-sessions"]), false));
+    v.push((
+        spec(&[
+            "gdbus", "call", "--session", "--dest", "org.freedesktop.ScreenSaver",
+            "--object-path", "/org/freedesktop/ScreenSaver", "--method",
+            "org.freedesktop.ScreenSaver.Lock",
+        ]),
+        false,
+    ));
+    v.push((
+        spec(&[
+            "dbus-send", "--session", "--type=method_call",
+            "--dest=org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+            "org.freedesktop.ScreenSaver.Lock",
+        ]),
+        false,
+    ));
+    v.push((spec(&["xdg-screensaver", "lock"]), false));
+    for prog in [
+        "cinnamon-screensaver-command",
+        "mate-screensaver-command",
+        "xfce4-screensaver-command",
+        "gnome-screensaver-command",
+    ] {
+        v.push((vec![prog.to_string(), "--lock".to_string()], false));
+    }
+    for prog in ["swaylock", "gtklock", "hyprlock", "i3lock"] {
+        v.push((spec(&[prog]), true));
+    }
+    v
+}
+
+fn lock_desktop() -> std::result::Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let session = std::env::var("XDG_SESSION_ID").ok();
+        let mut attempts: Vec<String> = Vec::new();
+        for (cmd, stays_running) in lock_candidates(session.as_deref()) {
+            if !which(&cmd[0]) {
+                attempts.push(format!("{} not installed", cmd[0]));
+                continue;
+            }
+            let r = if stays_running {
+                spawn_brief(&cmd, Duration::from_millis(400), None)
+            } else {
+                run_checked(&cmd, Duration::from_secs(3)).map(|_| String::new())
+            };
+            match r {
+                Ok(_) => return Ok(format!("locked via {}", cmd.join(" "))),
+                Err(e) => attempts.push(e),
+            }
+        }
+        Err(format!(
+            "could not lock this desktop ({}). Try: sudo apt install swaylock",
+            attempts.join("; ")
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        spawn_brief(
+            &spec(&["rundll32", "user32.dll,LockWorkStation"]),
+            Duration::from_millis(400),
+            None,
+        )
+        .map(|_| "locked via rundll32 LockWorkStation".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_checked(&spec(&["pmset", "displaysleepnow"]), Duration::from_secs(3))
+            .map(|_| "locked via pmset displaysleepnow".to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("locking is not supported on this OS".into())
+    }
+}
+
+// ------------------------------------------------------------------ media
+/// Media dispatch candidates in preference order, given which tools exist.
+/// playerctl (MPRIS) first; wpctl/pactl for system volume; ydotool/wtype
+/// media keys (Linux input codes / XF86 keysyms) after that. The caller
+/// adds enigo media keys as the final fallback.
+fn media_candidates(
+    action: &str,
+    value: i32,
+    playerctl: bool,
+    wpctl: bool,
+    pactl: bool,
+    ydotool: bool,
+    wtype: bool,
+) -> std::result::Result<Vec<CmdSpec>, String> {
+    // (playerctl args, wpctl spec, pactl spec, ydotool key code, wtype keysym)
+    let pct = value.clamp(0, 100);
+    let (pc, wp, pa, code, keysym): (
+        Option<Vec<String>>,
+        Option<CmdSpec>,
+        Option<CmdSpec>,
+        Option<u16>,
+        Option<&str>,
+    ) = match action {
+        "play_pause" | "toggle" => (
+            Some(spec(&["play-pause"])), None, None, Some(164), Some("XF86AudioPlay"),
+        ),
+        "play" => (Some(spec(&["play"])), None, None, Some(207), Some("XF86AudioPlay")),
+        "pause" => (Some(spec(&["pause"])), None, None, Some(119), Some("XF86AudioPause")),
+        "stop" => (Some(spec(&["stop"])), None, None, Some(166), Some("XF86AudioStop")),
+        "next" => (Some(spec(&["next"])), None, None, Some(163), Some("XF86AudioNext")),
+        "prev" | "previous" => (
+            Some(spec(&["previous"])), None, None, Some(165), Some("XF86AudioPrev"),
+        ),
+        "volume_up" => (
+            Some(spec(&["volume", "0.05+"])),
+            Some(spec(&["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"])),
+            Some(spec(&["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"])),
+            Some(115),
+            Some("XF86AudioRaiseVolume"),
+        ),
+        "volume_down" => (
+            Some(spec(&["volume", "0.05-"])),
+            Some(spec(&["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])),
+            Some(spec(&["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"])),
+            Some(114),
+            Some("XF86AudioLowerVolume"),
+        ),
+        "set_volume" => (
+            Some(vec!["volume".into(), format!("{:.2}", pct as f32 / 100.0)]),
+            Some(vec![
+                "wpctl".into(), "set-volume".into(), "@DEFAULT_AUDIO_SINK@".into(),
+                format!("{pct}%"),
+            ]),
+            Some(vec![
+                "pactl".into(), "set-sink-volume".into(), "@DEFAULT_SINK@".into(),
+                format!("{pct}%"),
+            ]),
+            None,
+            None,
+        ),
+        "mute" => (
+            None,
+            Some(spec(&["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])),
+            Some(spec(&["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])),
+            Some(113),
+            Some("XF86AudioMute"),
+        ),
         _ => return Err(format!("unknown media action {action}")),
     };
-    en.key(key, Direction::Click).map_err(|e| format!("{e:?}"))
+    let mut v: Vec<CmdSpec> = Vec::new();
+    if playerctl {
+        if let Some(args) = pc {
+            let mut s = vec!["playerctl".to_string()];
+            s.extend(args);
+            v.push(s);
+        }
+    }
+    if wpctl {
+        if let Some(s) = wp {
+            v.push(s);
+        }
+    }
+    if pactl {
+        if let Some(s) = pa {
+            v.push(s);
+        }
+    }
+    if ydotool {
+        if let Some(c) = code {
+            v.push(ydotool_key_spec(c));
+        }
+    }
+    if wtype {
+        if let Some(k) = keysym {
+            v.push(spec(&["wtype", "-k", k]));
+        }
+    }
+    Ok(v)
+}
+
+fn enigo_media(action: &str) -> std::result::Result<String, String> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+    let key = match action {
+        "play_pause" | "toggle" | "play" | "pause" => Key::MediaPlayPause,
+        "next" => Key::MediaNextTrack,
+        "prev" | "previous" => Key::MediaPrevTrack,
+        "volume_up" => Key::VolumeUp,
+        "volume_down" => Key::VolumeDown,
+        "set_volume" => {
+            return Err("set_volume needs playerctl or wpctl/pactl on Linux".into())
+        }
+        _ => return Err(format!("no media key for {action}")),
+    };
+    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("enigo: {e:?}"))?;
+    en.key(key, Direction::Click)
+        .map(|_| "enigo media key".to_string())
+        .map_err(|e| format!("enigo: {e:?}"))
+}
+
+fn media_control(action: &str, value: i32) -> std::result::Result<String, String> {
+    let linux = cfg!(target_os = "linux");
+    let candidates = media_candidates(
+        action,
+        value,
+        linux && which("playerctl"),
+        linux && which("wpctl"),
+        linux && which("pactl"),
+        linux && which("ydotool"),
+        linux && is_wayland() && which("wtype"),
+    )?;
+    let mut attempts: Vec<String> = Vec::new();
+    for cmd in &candidates {
+        match run_checked(cmd, Duration::from_secs(2)) {
+            Ok(_) => return Ok(format!("media {action} via {}", cmd.join(" "))),
+            Err(e) => attempts.push(e),
+        }
+    }
+    match enigo_media(action) {
+        Ok(method) => return Ok(format!("media {action} via {method}")),
+        Err(e) => attempts.push(e),
+    }
+    Err(format!(
+        "media {action} failed ({}). Install playerctl: sudo apt install playerctl",
+        attempts.join("; ")
+    ))
 }
 
 fn media_status() -> Option<(String, String, bool)> {
     if cfg!(target_os = "linux") && which("playerctl") {
-        let out = std::process::Command::new("playerctl")
-            .args(["metadata", "--format", "{{title}}\t{{artist}}\t{{status}}"])
-            .output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        let mut parts = s.trim().split('\t');
+        let out = run_checked(
+            &spec(&["playerctl", "metadata", "--format", "{{title}}\t{{artist}}\t{{status}}"]),
+            Duration::from_millis(300),
+        )
+        .ok()?;
+        let mut parts = out.trim().split('\t');
         let title = parts.next().unwrap_or("").to_string();
-        if title.is_empty() { return None; }
+        if title.is_empty() {
+            return None;
+        }
         let artist = parts.next().unwrap_or("").to_string();
         let playing = parts.next().unwrap_or("") == "Playing";
         return Some((title, artist, playing));
@@ -401,6 +848,7 @@ fn media_status() -> Option<(String, String, bool)> {
     None
 }
 
+// ------------------------------------------------------------------ input
 fn enigo_key(name: &str) -> Option<enigo::Key> {
     use enigo::Key;
     Some(match name.to_lowercase().as_str() {
@@ -418,60 +866,821 @@ fn enigo_key(name: &str) -> Option<enigo::Key> {
         "end" => Key::End,
         "pageup" | "page_up" => Key::PageUp,
         "pagedown" | "page_down" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
         s if s.chars().count() == 1 => Key::Unicode(s.chars().next().unwrap()),
         _ => return None,
     })
 }
 
-fn apply_remote_input(kind: &str, x: f64, y: f64, dx: f64, dy: f64, button: &str, key: &str, text: &str) -> std::result::Result<(), String> {
-    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
-    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("{e:?}"))?;
+/// Linux input-event key codes for `ydotool key <code>:1 <code>:0`
+/// (uinput; the only reliable synthetic input on Wayland compositors
+/// without a virtual-keyboard protocol, e.g. Pi OS labwc).
+fn ydotool_key_code(name: &str) -> Option<u16> {
+    Some(match name.to_lowercase().as_str() {
+        "esc" | "escape" => 1,
+        "backspace" => 14,
+        "tab" => 15,
+        "enter" | "return" => 28,
+        "ctrl" | "control" => 29,
+        "shift" => 42,
+        "alt" => 56,
+        "space" => 57,
+        "capslock" | "caps_lock" => 58,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "home" => 102,
+        "up" => 103,
+        "pageup" | "page_up" => 104,
+        "left" => 105,
+        "right" => 106,
+        "end" => 107,
+        "down" => 108,
+        "pagedown" | "page_down" => 109,
+        "delete" | "del" => 111,
+        "super" | "meta" | "win" => 125,
+        "f11" => 87,
+        "f12" => 88,
+        "1" => 2, "2" => 3, "3" => 4, "4" => 5, "5" => 6,
+        "6" => 7, "7" => 8, "8" => 9, "9" => 10, "0" => 11,
+        "-" => 12, "=" => 13, "[" => 26, "]" => 27,
+        ";" => 39, "'" => 40, "`" => 41, "\\" => 43,
+        "," => 51, "." => 52, "/" => 53,
+        "q" => 16, "w" => 17, "e" => 18, "r" => 19, "t" => 20,
+        "y" => 21, "u" => 22, "i" => 23, "o" => 24, "p" => 25,
+        "a" => 30, "s" => 31, "d" => 32, "f" => 33, "g" => 34,
+        "h" => 35, "j" => 36, "k" => 37, "l" => 38,
+        "z" => 44, "x" => 45, "c" => 46, "v" => 47, "b" => 48,
+        "n" => 49, "m" => 50,
+        _ => return None,
+    })
+}
+
+fn wtype_key_name(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    Some(match lower.as_str() {
+        "enter" | "return" => "Return".into(),
+        "esc" | "escape" => "Escape".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "BackSpace".into(),
+        "delete" | "del" => "Delete".into(),
+        "space" => "space".into(),
+        "left" => "Left".into(),
+        "right" => "Right".into(),
+        "up" => "Up".into(),
+        "down" => "Down".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" | "page_up" => "Prior".into(),
+        "pagedown" | "page_down" => "Next".into(),
+        "shift" => "Shift_L".into(),
+        "ctrl" | "control" => "Control_L".into(),
+        "alt" => "Alt_L".into(),
+        "super" | "meta" | "win" => "Super_L".into(),
+        s if s.len() >= 2 && s.starts_with('f') && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+            s.to_uppercase()
+        }
+        s if s.chars().count() == 1 => s.to_string(),
+        _ => return None,
+    })
+}
+
+fn ydotool_move_spec(dx: i32, dy: i32, absolute: bool) -> CmdSpec {
+    let mut s = spec(&["ydotool", "mousemove"]);
+    if absolute {
+        s.push("--absolute".into());
+    }
+    s.push("--".into());
+    s.push(dx.to_string());
+    s.push(dy.to_string());
+    s
+}
+fn ydotool_wheel_spec(dy: i32) -> CmdSpec {
+    vec![
+        "ydotool".into(), "mousemove".into(), "--wheel".into(), "--".into(),
+        "0".into(), dy.to_string(),
+    ]
+}
+fn ydotool_click_spec(button: &str) -> CmdSpec {
+    // ydotool click codes: 0xC0 left, 0xC1 right, 0xC2 middle.
+    let code = match button {
+        "right" => "0xC1",
+        "middle" => "0xC2",
+        _ => "0xC0",
+    };
+    spec(&["ydotool", "click", code])
+}
+fn ydotool_key_spec(code: u16) -> CmdSpec {
+    vec![
+        "ydotool".into(),
+        "key".into(),
+        format!("{code}:1"),
+        format!("{code}:0"),
+    ]
+}
+fn ydotool_type_spec(text: &str) -> CmdSpec {
+    vec!["ydotool".into(), "type".into(), "--".into(), text.to_string()]
+}
+fn wtype_text_spec(text: &str) -> CmdSpec {
+    vec!["wtype".into(), "--".into(), text.to_string()]
+}
+fn wtype_key_spec(name: &str) -> Option<CmdSpec> {
+    wtype_key_name(name).map(|k| spec(&["wtype", "-k", &k]))
+}
+
+fn presentation_key(action: &str) -> Option<&'static str> {
+    Some(match action {
+        "next" => "right",
+        "prev" | "previous" => "left",
+        "start" => "f5",
+        "stop" => "escape",
+        "blank" => "b",
+        _ => return None,
+    })
+}
+
+/// Mousepad deltas are phone-screen pixels; scale them up for the desktop
+/// pointer and carry the fractional remainder so slow drags still move
+/// instead of rounding to zero every event.
+const MOUSEPAD_SCALE: f64 = 1.5;
+fn scale_delta(dx: f64, dy: f64, remainder: (f64, f64)) -> ((i32, i32), (f64, f64)) {
+    let x = dx * MOUSEPAD_SCALE + remainder.0;
+    let y = dy * MOUSEPAD_SCALE + remainder.1;
+    let xi = x.trunc() as i32;
+    let yi = y.trunc() as i32;
+    ((xi, yi), (x - xi as f64, y - yi as f64))
+}
+
+enum InputAttempt {
+    Cmds(String, Vec<CmdSpec>),
+    Enigo,
+}
+
+/// Ordered input attempts. Wayland: ydotool/wtype first (enigo's Wayland
+/// backend cannot inject into other apps on most compositors — that is why
+/// mousepad/type silently did nothing on the Pi). X11/other: enigo first.
+#[allow(clippy::too_many_arguments)]
+fn remote_input_attempts(
+    kind: &str,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    button: &str,
+    key: &str,
+    text: &str,
+    wayland: bool,
+    ydotool: bool,
+    wtype: bool,
+) -> std::result::Result<Vec<InputAttempt>, String> {
+    let mut ydotool_attempt: Option<InputAttempt> = None;
+    let mut wtype_attempt: Option<InputAttempt> = None;
     match kind {
         "mouse_move" => {
-            if dx != 0.0 || dy != 0.0 {
-                en.move_mouse(dx as i32, dy as i32, Coordinate::Rel).map_err(|e| format!("{e:?}"))
-            } else {
-                en.move_mouse(x as i32, y as i32, Coordinate::Abs).map_err(|e| format!("{e:?}"))
+            if ydotool {
+                let cmd = if dx != 0 || dy != 0 {
+                    ydotool_move_spec(dx, dy, false)
+                } else {
+                    ydotool_move_spec(x.round() as i32, y.round() as i32, true)
+                };
+                ydotool_attempt = Some(InputAttempt::Cmds("ydotool mousemove".into(), vec![cmd]));
             }
         }
         "mouse_click" => {
-            if x != 0.0 || y != 0.0 { let _ = en.move_mouse(x as i32, y as i32, Coordinate::Abs); }
-            let b = match button { "right" => Button::Right, "middle" => Button::Middle, _ => Button::Left };
-            en.button(b, Direction::Click).map_err(|e| format!("{e:?}"))
+            if ydotool {
+                let mut cmds = Vec::new();
+                if x != 0.0 || y != 0.0 {
+                    cmds.push(ydotool_move_spec(x.round() as i32, y.round() as i32, true));
+                }
+                cmds.push(ydotool_click_spec(button));
+                ydotool_attempt = Some(InputAttempt::Cmds("ydotool click".into(), cmds));
+            }
         }
-        "scroll" => en.scroll(dy as i32, Axis::Vertical).map_err(|e| format!("{e:?}")),
+        "scroll" => {
+            if ydotool {
+                ydotool_attempt = Some(InputAttempt::Cmds(
+                    "ydotool wheel".into(),
+                    vec![ydotool_wheel_spec(dy)],
+                ));
+            }
+        }
         "key" => {
-            let k = enigo_key(key).ok_or_else(|| format!("unknown key {key}"))?;
-            en.key(k, Direction::Click).map_err(|e| format!("{e:?}"))
+            if ydotool {
+                if let Some(code) = ydotool_key_code(key) {
+                    ydotool_attempt = Some(InputAttempt::Cmds(
+                        "ydotool key".into(),
+                        vec![ydotool_key_spec(code)],
+                    ));
+                }
+            }
+            if wtype {
+                if let Some(cmd) = wtype_key_spec(key) {
+                    wtype_attempt = Some(InputAttempt::Cmds("wtype key".into(), vec![cmd]));
+                }
+            }
+            if ydotool_attempt.is_none() && wtype_attempt.is_none() && enigo_key(key).is_none() {
+                return Err(format!("unknown key {key}"));
+            }
         }
-        "text" => en.text(text).map_err(|e| format!("{e:?}")),
-        _ => Err(format!("unknown remote_input kind {kind}")),
+        "text" => {
+            if wtype {
+                wtype_attempt = Some(InputAttempt::Cmds(
+                    "wtype".into(),
+                    vec![wtype_text_spec(text)],
+                ));
+            }
+            if ydotool {
+                ydotool_attempt = Some(InputAttempt::Cmds(
+                    "ydotool type".into(),
+                    vec![ydotool_type_spec(text)],
+                ));
+            }
+        }
+        _ => return Err(format!("unknown remote_input kind {kind}")),
+    }
+    // Text: wtype first (layout/unicode correct). Everything else ydotool.
+    let mut cmds: Vec<InputAttempt> = Vec::new();
+    if kind == "text" {
+        if let Some(a) = wtype_attempt { cmds.push(a); }
+        if let Some(a) = ydotool_attempt { cmds.push(a); }
+    } else {
+        if let Some(a) = ydotool_attempt { cmds.push(a); }
+        if let Some(a) = wtype_attempt { cmds.push(a); }
+    }
+    if wayland {
+        cmds.push(InputAttempt::Enigo);
+        Ok(cmds)
+    } else {
+        let mut v = vec![InputAttempt::Enigo];
+        v.extend(cmds);
+        Ok(v)
     }
 }
 
-fn apply_presentation(action: &str) -> std::result::Result<(), String> {
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("{e:?}"))?;
-    let key = match action {
-        "next" => Key::RightArrow,
-        "prev" => Key::LeftArrow,
-        "start" => Key::F5,
-        "stop" => Key::Escape,
-        "blank" => Key::Unicode('b'),
-        _ => return Err(format!("unknown presentation action {action}")),
+#[allow(clippy::too_many_arguments)]
+fn enigo_remote_input(
+    kind: &str,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    button: &str,
+    key: &str,
+    text: &str,
+) -> std::result::Result<String, String> {
+    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+    let mut en = Enigo::new(&Settings::default()).map_err(|e| format!("enigo: {e:?}"))?;
+    let r = match kind {
+        "mouse_move" => {
+            if dx != 0 || dy != 0 {
+                en.move_mouse(dx, dy, Coordinate::Rel)
+            } else {
+                en.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs)
+            }
+        }
+        "mouse_click" => {
+            if x != 0.0 || y != 0.0 {
+                let _ = en.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs);
+            }
+            let b = match button {
+                "right" => Button::Right,
+                "middle" => Button::Middle,
+                _ => Button::Left,
+            };
+            en.button(b, Direction::Click)
+        }
+        "scroll" => en.scroll(dy, Axis::Vertical),
+        "key" => {
+            let k = enigo_key(key).ok_or_else(|| format!("unknown key {key}"))?;
+            en.key(k, Direction::Click)
+        }
+        "text" => en.text(text),
+        _ => return Err(format!("unknown remote_input kind {kind}")),
     };
-    en.key(key, Direction::Click).map_err(|e| format!("{e:?}"))
+    r.map(|_| "enigo".to_string()).map_err(|e| format!("enigo: {e:?}"))
 }
 
-fn notify_native(summary: &str, body: &str) {
-    let _ = notify_rust::Notification::new().summary(summary).body(body).appname("GlassConnect").show();
+#[allow(clippy::too_many_arguments)]
+fn apply_remote_input(
+    kind: &str,
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    button: &str,
+    key: &str,
+    text: &str,
+) -> std::result::Result<String, String> {
+    // Scale + accumulate mousepad deltas (see scale_delta).
+    let (mut dx_i, mut dy_i) = (dx.round() as i32, dy.round() as i32);
+    if kind == "mouse_move" && (dx != 0.0 || dy != 0.0) {
+        static REMAINDER: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+        let mut rem = REMAINDER.lock().unwrap();
+        let ((sx, sy), new_rem) = scale_delta(dx, dy, *rem);
+        *rem = new_rem;
+        dx_i = sx;
+        dy_i = sy;
+        if dx_i == 0 && dy_i == 0 {
+            return Ok("mouse_move accumulated (below 1px so far)".into());
+        }
+    }
+    if kind == "scroll" && dy_i == 0 && dy != 0.0 {
+        dy_i = if dy > 0.0 { 1 } else { -1 };
+    }
+    let linux = cfg!(target_os = "linux");
+    let attempts = remote_input_attempts(
+        kind,
+        x,
+        y,
+        dx_i,
+        dy_i,
+        button,
+        key,
+        text,
+        linux && is_wayland(),
+        linux && which("ydotool"),
+        linux && is_wayland() && which("wtype"),
+    )?;
+    let timeout = if kind == "text" {
+        Duration::from_millis((700 + 30 * text.chars().count() as u64).min(5000))
+    } else {
+        Duration::from_millis(700)
+    };
+    let mut errors: Vec<String> = Vec::new();
+    for attempt in attempts {
+        match attempt {
+            InputAttempt::Cmds(method, cmds) => {
+                let mut ok = true;
+                for cmd in &cmds {
+                    if let Err(e) = run_checked(cmd, timeout) {
+                        errors.push(e);
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Ok(format!("{kind} via {method}"));
+                }
+            }
+            InputAttempt::Enigo => {
+                match enigo_remote_input(kind, x, y, dx_i, dy_i, button, key, text) {
+                    Ok(method) => return Ok(format!("{kind} via {method}")),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+    }
+    Err(format!(
+        "remote {kind} failed ({}). {}",
+        errors.join("; "),
+        if linux { INPUT_SETUP_HINT } else { "" }
+    ))
+}
+
+fn apply_presentation(action: &str) -> std::result::Result<String, String> {
+    let key = presentation_key(action)
+        .ok_or_else(|| format!("unknown presentation action {action}"))?;
+    apply_remote_input("key", 0.0, 0.0, 0.0, 0.0, "", key, "")
+        .map(|m| format!("presentation {action} via {m}"))
+}
+
+// ------------------------------------------------------------------ clipboard
+fn clipboard_copy_spec(tool: &str) -> Option<CmdSpec> {
+    Some(match tool {
+        // --foreground: wl-copy stays alive serving the selection; we keep
+        // the child handle and replace it on the next set. Without it
+        // wl-copy forks, which also works but leaves an unmanaged process.
+        "wl-copy" => spec(&["wl-copy", "--foreground"]),
+        "xclip" => spec(&["xclip", "-selection", "clipboard", "-i"]),
+        "xsel" => spec(&["xsel", "--clipboard", "--input"]),
+        _ => return None,
+    })
+}
+fn clipboard_paste_spec(tool: &str) -> Option<CmdSpec> {
+    Some(match tool {
+        "wl-paste" => spec(&["wl-paste", "--no-newline"]),
+        "xclip" => spec(&["xclip", "-selection", "clipboard", "-o"]),
+        "xsel" => spec(&["xsel", "--clipboard", "--output"]),
+        _ => return None,
+    })
+}
+
+/// The process currently serving our clipboard selection (wl-copy
+/// --foreground, or a still-running xclip/xsel). Replaced — and the old one
+/// killed — on each successful set.
+static CLIPBOARD_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+fn set_via_clipboard_tool(tool: &str, text: &str) -> std::result::Result<String, String> {
+    let cmd = clipboard_copy_spec(tool).ok_or_else(|| format!("unknown clipboard tool {tool}"))?;
+    let mut child = std::process::Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("{tool} not found (not installed?)")
+            } else {
+                format!("could not start {tool}: {e}")
+            }
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(text.as_bytes());
+    } // stdin closed here: the tool now owns the selection
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Exited: success means it forked to serve the selection
+                // (xclip/xsel) or handed it to the compositor.
+                let mut stderr = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = e.read_to_string(&mut stderr);
+                }
+                if status.success() {
+                    if let Some(mut old) = CLIPBOARD_CHILD.lock().unwrap().take() {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                    return Ok(tool.to_string());
+                }
+                return Err(format!(
+                    "{tool} exited with {}{}",
+                    status,
+                    stderr_suffix(&stderr)
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Still running = serving the selection in the
+                    // foreground (wl-copy --foreground). Keep the handle.
+                    let mut slot = CLIPBOARD_CHILD.lock().unwrap();
+                    if let Some(mut old) = slot.replace(child) {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                    return Ok(tool.to_string());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(format!("waiting for {tool} failed: {e}")),
+        }
+    }
+}
+
+fn clipboard_set(text: &str) -> std::result::Result<String, String> {
+    let mut attempts: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        // Wayland: wl-copy is the reliable route (arboard needs the
+        // data-control protocol, which labwc/Pi OS may not expose to it).
+        // X11: xclip/xsel, then arboard.
+        let tools: &[&str] = if is_wayland() {
+            &["wl-copy", "xclip", "xsel"]
+        } else {
+            &["xclip", "xsel"]
+        };
+        for tool in tools {
+            if !which(tool) {
+                attempts.push(format!("{tool} not installed"));
+                continue;
+            }
+            match set_via_clipboard_tool(tool, text) {
+                Ok(method) => return Ok(method),
+                Err(e) => attempts.push(e),
+            }
+        }
+    }
+    match arboard::Clipboard::new()
+        .map_err(|e| e.to_string())
+        .and_then(|mut c| c.set_text(text.to_string()).map_err(|e| e.to_string()))
+    {
+        Ok(()) => Ok("arboard".to_string()),
+        Err(e) => {
+            attempts.push(format!("arboard: {e}"));
+            Err(format!(
+                "could not set clipboard ({}). {}",
+                attempts.join("; "),
+                if cfg!(target_os = "linux") && is_wayland() {
+                    "Install wl-clipboard: sudo apt install wl-clipboard"
+                } else {
+                    ""
+                }
+            ))
+        }
+    }
+}
+
+fn clipboard_get_result(timeout: Duration) -> std::result::Result<String, String> {
+    let mut attempts: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let tools: &[&str] = if is_wayland() {
+            &["wl-paste", "xclip", "xsel"]
+        } else {
+            &["xclip", "xsel"]
+        };
+        for tool in tools {
+            if !which(tool) {
+                attempts.push(format!("{tool} not installed"));
+                continue;
+            }
+            let cmd = clipboard_paste_spec(tool).unwrap();
+            match run_checked(&cmd, timeout) {
+                Ok(text) => return Ok(text),
+                Err(e) => attempts.push(e),
+            }
+        }
+    }
+    match arboard::Clipboard::new()
+        .map_err(|e| e.to_string())
+        .and_then(|mut c| c.get_text().map_err(|e| e.to_string()))
+    {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            attempts.push(format!("arboard: {e}"));
+            Err(format!("could not read clipboard ({})", attempts.join("; ")))
+        }
+    }
 }
 fn clipboard_get() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok()
+    clipboard_get_result(Duration::from_millis(800))
+        .ok()
+        .filter(|t| !t.is_empty())
 }
-fn clipboard_set(text: &str) -> std::result::Result<(), String> {
-    arboard::Clipboard::new().map_err(|e| e.to_string())?
-        .set_text(text.to_string()).map_err(|e| e.to_string())
+
+// ------------------------------------------------------------------ share
+fn validate_share_url(raw: &str) -> std::result::Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("shared URL is empty".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("shared URL contains spaces/control characters: {url}"));
+    }
+    let lower = url.to_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        &url[url.len() - r.len()..]
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        &url[url.len() - r.len()..]
+    } else {
+        return Err(format!("only http:// and https:// URLs can be opened, got: {url}"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty() {
+        return Err(format!("shared URL has no host: {url}"));
+    }
+    Ok(url.to_string())
+}
+
+fn share_url_spec(url: &str, os: &str) -> CmdSpec {
+    match os {
+        "macos" => vec!["open".into(), url.to_string()],
+        "windows" => vec![
+            "cmd".into(), "/C".into(), "start".into(), String::new(), url.to_string(),
+        ],
+        _ => vec!["xdg-open".into(), url.to_string()],
+    }
+}
+
+fn open_share_url(raw: &str) -> std::result::Result<String, String> {
+    let url = validate_share_url(raw)?;
+    let cmd = share_url_spec(&url, std::env::consts::OS);
+    // Checked: an immediate xdg-open failure (no browser, bad handler) is
+    // reported; still running after the grace period = browser launching.
+    spawn_brief(&cmd, Duration::from_millis(700), None)
+        .map(|_| format!("opened {url} via {}", cmd[0]))
+}
+
+fn run_command_spec(command: &str, windows: bool) -> CmdSpec {
+    if windows {
+        vec!["cmd".into(), "/C".into(), command.to_string()]
+    } else {
+        vec!["sh".into(), "-c".into(), command.to_string()]
+    }
+}
+
+fn notify_native(summary: &str, body: &str) -> bool {
+    notify_rust::Notification::new()
+        .summary(summary)
+        .body(body)
+        .appname("GlassConnect")
+        .show()
+        .is_ok()
+}
+
+/// Remote-input ack throttling: at most one ack per second, except that an
+/// error right after a success (or the first ack) goes out immediately so
+/// the phone can show why input stopped working.
+fn should_ack_remote(
+    last_ack: Option<Instant>,
+    now: Instant,
+    ok: bool,
+    last_ok: Option<bool>,
+) -> bool {
+    match last_ack {
+        None => true,
+        Some(t) => {
+            now.duration_since(t) >= Duration::from_secs(1)
+                || (!ok && last_ok == Some(true))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ control worker
+/// Incoming control actions run on one worker thread, in order, so a slow
+/// helper (lock attempts, xdg-open, wl-copy) never freezes the UI and
+/// mousepad moves cannot overtake each other. Every job ends in an
+/// action_result ack to the peer — success with the method used, or failure
+/// with the plain reason.
+enum ControlKind {
+    Lock,
+    Clipboard(String),
+    ShareText(String),
+    ShareUrl(String),
+    Media { action: String, value: i32 },
+    RemoteInput {
+        kind: String,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        button: String,
+        key: String,
+        text: String,
+    },
+    Presentation(String),
+    FindPhone(bool),
+    RunCommand { name: String, command: Option<String> },
+}
+struct ControlJob {
+    conn: ConnHandle,
+    action: String,
+    kind: ControlKind,
+}
+
+fn ack_via(conn: &ConnHandle, action: &str, result: &std::result::Result<String, String>) {
+    let (ok, message) = match result {
+        Ok(m) => (true, m.clone()),
+        Err(e) => (false, e.clone()),
+    };
+    let _ = conn.send(&Message::ActionResult {
+        action: action.to_string(),
+        ok,
+        message,
+    });
+}
+
+/// Merge a queued mousepad move into the one about to run (same peer and
+/// action): the worker may be slower than the phone's drag events, and a
+/// backlog of stale moves is pure pointer lag.
+fn merge_control_move(job: &mut ControlJob, next: &ControlJob) -> bool {
+    if job.action != next.action || job.conn.peer_id != next.conn.peer_id {
+        return false;
+    }
+    let (
+        ControlKind::RemoteInput { kind: k1, x: x1, y: y1, dx: dx1, dy: dy1, .. },
+        ControlKind::RemoteInput { kind: k2, x: x2, y: y2, dx: dx2, dy: dy2, .. },
+    ) = (&mut job.kind, &next.kind)
+    else {
+        return false;
+    };
+    if k1 != "mouse_move" || k2 != "mouse_move" {
+        return false;
+    }
+    if *dx2 != 0.0 || *dy2 != 0.0 || *dx1 != 0.0 || *dy1 != 0.0 {
+        *dx1 += *dx2;
+        *dy1 += *dy2;
+    } else {
+        *x1 = *x2;
+        *y1 = *y2;
+    }
+    true
+}
+
+fn control_worker(rx: mpsc::Receiver<ControlJob>, tx: EventTx) {
+    let mut last_remote_ack: Option<Instant> = None;
+    let mut last_remote_ok: Option<bool> = None;
+    let mut held_job: Option<ControlJob> = None;
+    loop {
+        let mut job = match held_job.take() {
+            Some(j) => j,
+            None => match rx.recv() {
+                Ok(j) => j,
+                Err(_) => break,
+            },
+        };
+        // Coalesce any mousepad moves already queued behind this one.
+        while let Ok(next) = rx.try_recv() {
+            if !merge_control_move(&mut job, &next) {
+                held_job = Some(next);
+                break;
+            }
+        }
+        let is_remote = job.action == "remote_input" || job.action == "screen_input";
+        let result: std::result::Result<String, String> = match &job.kind {
+            ControlKind::Lock => lock_desktop(),
+            ControlKind::Clipboard(text) => {
+                let r = clipboard_set(text);
+                if r.is_ok() {
+                    let _ = tx.send(Event::ClipboardSet(text.clone()));
+                }
+                r.map(|m| format!("clipboard set via {m}"))
+            }
+            ControlKind::ShareText(text) => {
+                let _ = tx.send(Event::Log(format!("shared text: {}", truncate(text, 200))));
+                let r = clipboard_set(text);
+                if r.is_ok() {
+                    let _ = tx.send(Event::ClipboardSet(text.clone()));
+                    notify_native("Shared text (copied)", text);
+                } else {
+                    notify_native("Shared text (copy failed)", text);
+                }
+                r.map(|m| format!("shared text copied via {m}"))
+            }
+            ControlKind::ShareUrl(url) => open_share_url(url),
+            ControlKind::Media { action, value } => media_control(action, *value),
+            ControlKind::RemoteInput { kind, x, y, dx, dy, button, key, text } => {
+                apply_remote_input(kind, *x, *y, *dx, *dy, button, key, text)
+            }
+            ControlKind::Presentation(action) => apply_presentation(action),
+            ControlKind::FindPhone(ring) => {
+                if *ring {
+                    if notify_native(
+                        "Find my desktop",
+                        "Your phone is looking for this computer",
+                    ) {
+                        Ok("ringing this desktop (notification shown)".into())
+                    } else {
+                        Err("could not show the find-my-desktop notification".into())
+                    }
+                } else {
+                    Ok("ring stopped".into())
+                }
+            }
+            ControlKind::RunCommand { name, command } => match command {
+                Some(cmd) => spawn_brief(
+                    &run_command_spec(cmd, cfg!(windows)),
+                    Duration::from_millis(400),
+                    Some((tx.clone(), format!("command '{name}'"))),
+                )
+                .map(|_| format!("command '{name}' started")),
+                None => Err(format!(
+                    "command '{name}' is not in the allowlist on this desktop"
+                )),
+            },
+        };
+        if is_remote {
+            let now = Instant::now();
+            if should_ack_remote(last_remote_ack, now, result.is_ok(), last_remote_ok) {
+                ack_via(&job.conn, &job.action, &result);
+                last_remote_ack = Some(now);
+                last_remote_ok = Some(result.is_ok());
+                if let Err(e) = &result {
+                    let _ = tx.send(Event::Log(format!("{} failed: {e}", job.action)));
+                }
+            }
+        } else {
+            ack_via(&job.conn, &job.action, &result);
+            match &result {
+                Ok(m) => {
+                    let _ = tx.send(Event::Log(format!("{}: {m}", job.action)));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Log(format!("{} failed: {e}", job.action)));
+                }
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ screen capture
@@ -538,7 +1747,7 @@ fn encode_jpeg(w: u32, h: u32, rgb: &[u8], max_w: u32, quality: u8) -> std::resu
     Ok((ow, oh, out.into_inner()))
 }
 
-fn start_screen_share(conn: ConnHandle, max_w: u32, quality: u32, stop: Arc<AtomicBool>, tx: mpsc::Sender<Event>) {
+fn start_screen_share(conn: ConnHandle, max_w: u32, quality: u32, stop: Arc<AtomicBool>, tx: EventTx) {
     std::thread::spawn(move || {
         let mut seq: u64 = 0;
         let mut quality = quality.clamp(20, 95) as u8;
@@ -583,13 +1792,39 @@ struct DeviceInfo {
 struct Notif { peer: String, id: String, app: String, title: String, text: String, actions: Vec<String> }
 struct Incoming { name: String, size: u64, re: Reassembler }
 
+/// Coalesce consecutive mousepad moves from the same peer: sum relative
+/// deltas (or keep the latest absolute position) so a drag flood becomes
+/// one ydotool/enigo call per frame instead of a growing backlog.
+fn try_merge_remote_move(back: &mut Event, ev: &Event) -> bool {
+    let (
+        Event::Msg(p1, c1, Message::RemoteInput { kind: k1, x: x1, y: y1, dx: dx1, dy: dy1, .. }),
+        Event::Msg(p2, c2, Message::RemoteInput { kind: k2, x: x2, y: y2, dx: dx2, dy: dy2, .. }),
+    ) = (back, ev)
+    else {
+        return false;
+    };
+    if p1 != p2 || c1 != c2 || k1 != "mouse_move" || k2 != "mouse_move" {
+        return false;
+    }
+    if *dx2 != 0.0 || *dy2 != 0.0 || *dx1 != 0.0 || *dy1 != 0.0 {
+        *dx1 += *dx2;
+        *dy1 += *dy2;
+    } else {
+        *x1 = *x2;
+        *y1 = *y2;
+    }
+    true
+}
+
 struct App {
     cfg: Config,
     cfg_path: PathBuf,
     trusted: Arc<Mutex<TrustedStore>>,
     trusted_path: PathBuf,
-    tx: mpsc::Sender<Event>,
+    tx: EventTx,
     rx: mpsc::Receiver<Event>,
+    pending_events: VecDeque<Event>,
+    control_tx: mpsc::Sender<ControlJob>,
     devices: HashMap<String, DeviceInfo>,
     conns: HashMap<String, ConnHandle>,
     gates: HashMap<String, PairingGate>,
@@ -618,7 +1853,15 @@ struct App {
     last_clip: String,
     last_clip_poll: Instant,
     last_battery_send: Instant,
+    battery_cache: Option<(i32, bool)>,
+    battery_checked: Option<Instant>,
     last_cfg_json: String,
+    last_cfg_check: Instant,
+    was_paired: bool,
+    last_action_result: String,
+    screenshot_path: Option<String>,
+    last_slow_frame_log: Option<Instant>,
+    last_feature_off_ack: Option<Instant>,
     frames: u64,
     // inputs
     direct_ip: String,
@@ -636,13 +1879,19 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         let (cfg, cfg_path) = load_config();
         cfg.save(&cfg_path);
         let trusted_path = config_dir().join("trusted.json");
         let trusted = Arc::new(Mutex::new(TrustedStore::load(&trusted_path)));
-        let (tx, rx) = mpsc::channel();
+        let (raw_tx, rx) = mpsc::channel();
+        let tx = EventTx { tx: raw_tx, ctx };
         start_network(&cfg, trusted.clone(), tx.clone());
+        let (control_tx, control_rx) = mpsc::channel::<ControlJob>();
+        {
+            let tx = tx.clone();
+            std::thread::spawn(move || control_worker(control_rx, tx));
+        }
         // Diagnostics/testing hooks: GLASSCONNECT_CONNECT=host:port auto-connects
         // on startup (used for two-instance loopback checks / screenshots).
         if let Ok(addr) = std::env::var("GLASSCONNECT_CONNECT") {
@@ -659,6 +1908,7 @@ impl App {
         Self {
             last_cfg_json: serde_json::to_string(&cfg).unwrap_or_default(),
             cfg, cfg_path, trusted, trusted_path, tx, rx,
+            pending_events: VecDeque::new(), control_tx,
             devices, conns: HashMap::new(), gates: HashMap::new(),
             connecting: HashSet::new(), last_connect: HashMap::new(), selected: None,
             log: vec!["GlassConnect started".into()],
@@ -667,8 +1917,13 @@ impl App {
             pending_pair: None, ci_probed: HashSet::new(), screenshot_done: false, incoming: HashMap::new(), outgoing: HashMap::new(),
             screen_tex: None, screen_dims: (0, 0), screen_seq: 0, viewing: false,
             share_stop: None, share_dims: (1920, 1080), screen_error: String::new(), screen_drag_start: None,
-            last_clip: clipboard_get().unwrap_or_default(),
-            last_clip_poll: Instant::now(), last_battery_send: Instant::now() - Duration::from_secs(3600),
+            last_clip: clipboard_get_result(Duration::from_millis(300)).unwrap_or_default(),
+            last_clip_poll: Instant::now(), last_battery_send: Instant::now(),
+            battery_cache: None, battery_checked: None,
+            last_cfg_check: Instant::now(), was_paired: false,
+            last_action_result: String::new(),
+            screenshot_path: std::env::var("GLASSCONNECT_SCREENSHOT").ok(),
+            last_slow_frame_log: None, last_feature_off_ack: None,
             frames: 0,
             direct_ip: String::new(), share_text: String::new(), share_url: String::new(),
             sms_address: String::new(), sms_body: String::new(), notif_reply: String::new(),
@@ -681,8 +1936,62 @@ impl App {
     fn log(&mut self, s: impl Into<String>) {
         let s = s.into();
         if auto_accept() { eprintln!("GLASSCONNECT-CI {s}"); }
+        if self.log.last().map(|l| l == &s).unwrap_or(false) {
+            return; // dedupe consecutive repeats (error floods)
+        }
         self.log.push(s);
-        if self.log.len() > 300 { self.log.drain(..100); }
+        if self.log.len() > 200 { self.log.drain(..50); }
+    }
+
+    fn paired_any(&self) -> bool {
+        self.conns.values().any(|c| c.paired.load(Ordering::SeqCst))
+    }
+
+    /// Battery, cached for 60s: the old code re-read /sys on every frame.
+    fn cached_battery(&mut self) -> Option<(i32, bool)> {
+        if self.battery_checked.map(|t| t.elapsed() >= Duration::from_secs(60)).unwrap_or(true) {
+            self.battery_cache = battery_status();
+            self.battery_checked = Some(Instant::now());
+        }
+        self.battery_cache
+    }
+
+    fn send_ack(&mut self, peer: &str, action: &str, ok: bool, message: String) {
+        if let Some(c) = self.conns.get(peer).cloned() {
+            let _ = c.send(&Message::ActionResult {
+                action: action.to_string(),
+                ok,
+                message,
+            });
+        }
+    }
+
+    /// Feature-off is a failed ack with the reason, never a silent return:
+    /// the phone can then say "turned off on the desktop" instead of the
+    /// button appearing to do nothing.
+    fn ack_feature_off(&mut self, peer: &str, action: &str, feature: &str) {
+        // Mousepad floods must not become ack floods when input is off.
+        if action == "remote_input" || action == "screen_input" {
+            if self.last_feature_off_ack
+                .map(|t| t.elapsed() < Duration::from_secs(1))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            self.last_feature_off_ack = Some(Instant::now());
+        }
+        let msg = format!("{feature} is turned off in GlassConnect Settings on this desktop");
+        self.log(format!("{action} rejected: {msg}"));
+        self.send_ack(peer, action, false, msg);
+    }
+
+    fn queue_control(&mut self, peer: &str, action: &str, kind: ControlKind) {
+        if let Some(conn) = self.conns.get(peer).cloned() {
+            let job = ControlJob { conn: conn.clone(), action: action.to_string(), kind };
+            if self.control_tx.send(job).is_err() {
+                ack_via(&conn, action, &Err("control worker stopped".to_string()));
+            }
+        }
     }
 
     fn selected_conn(&self) -> Option<ConnHandle> {
@@ -786,7 +2095,7 @@ impl App {
             self.cfg.commands.iter().map(|c| c.name.clone()).collect()
         } else { Vec::new() };
         self.send_to(peer, &Message::CommandList { names });
-        if let Some((level, charging)) = battery_status() {
+        if let Some((level, charging)) = self.cached_battery() {
             self.send_to(peer, &Message::Battery { level, charging });
         }
         self.send_to(peer, &Message::Connectivity { signal: -1, network: "desktop".into() });
@@ -805,14 +2114,32 @@ impl App {
         });
     }
 
-    fn poll_events(&mut self, ctx: &egui::Context) {
+    /// Returns true if anything was processed or is still queued.
+    /// Events are coalesced (mousepad moves) and processed under a frame
+    /// budget so a flood (screen frames, input) cannot freeze the UI;
+    /// leftovers stay queued and update() repaints immediately for them.
+    fn poll_events(&mut self, ctx: &egui::Context) -> bool {
         while let Ok(ev) = self.rx.try_recv() {
+            if let Some(back) = self.pending_events.back_mut() {
+                if try_merge_remote_move(back, &ev) {
+                    continue;
+                }
+            }
+            self.pending_events.push_back(ev);
+        }
+        let start = Instant::now();
+        let mut processed = 0usize;
+        while let Some(ev) = self.pending_events.pop_front() {
+            processed += 1;
             match ev {
                 Event::Log(s) => self.log(s),
                 Event::ScreenError(e) => {
                     self.screen_error = e.clone();
                     self.share_stop = None;
                     self.log(format!("screen share stopped: {e}"));
+                }
+                Event::ClipboardSet(text) => {
+                    self.last_clip = text;
                 }
                 Event::Discovered(a, addr) => {
                     let d = self.devices.entry(a.id.clone()).or_default();
@@ -947,6 +2274,9 @@ impl App {
                     }
                 }
             }
+            if processed >= 128 || start.elapsed() >= Duration::from_millis(12) {
+                break;
+            }
         }
         // CI only: auto-accept a pending pairing (see auto_accept()).
         if auto_accept() {
@@ -955,6 +2285,7 @@ impl App {
                 self.accept_pair(ctx, &peer);
             }
         }
+        processed > 0 || !self.pending_events.is_empty()
     }
 
     fn handle_msg(&mut self, ctx: &egui::Context, peer: String, msg: Message) {
@@ -979,6 +2310,7 @@ impl App {
             Message::Ping { msg } => {
                 self.log(format!("ping: {msg}"));
                 self.send_to(&peer, &Message::Pong {});
+                self.send_ack(&peer, "ping", true, "pong".into());
                 notify_native("GlassConnect ping", &msg);
             }
             Message::Pong {} => self.log("pong received"),
@@ -999,28 +2331,32 @@ impl App {
             }
             Message::NotificationAction { id, action_index, text: _ } => {
                 self.log(format!("notification action {action_index} on {id} (desktop notifications have no actions to run)"));
+                self.send_ack(&peer, "notification_action", false,
+                    "desktop notifications have no actions to run".into());
             }
             Message::NotificationDismiss { id } => {
                 self.notifications.retain(|n| n.id != id);
             }
             Message::Clipboard { text } => {
-                if !s.clipboard { return; }
-                match clipboard_set(&text) {
-                    Ok(()) => { self.last_clip = text; self.log("clipboard received from peer"); }
-                    Err(e) => self.log(format!("clipboard set failed: {e}")),
+                if !s.clipboard {
+                    self.ack_feature_off(&peer, "clipboard", "Clipboard sync");
+                    return;
                 }
+                self.queue_control(&peer, "clipboard", ControlKind::Clipboard(text));
             }
             Message::ShareText { text } => {
-                if !s.share { return; }
-                let _ = clipboard_set(&text);
-                self.last_clip = text.clone();
-                notify_native("Shared text (copied)", &text);
-                self.log(format!("shared text: {text}"));
+                if !s.share {
+                    self.ack_feature_off(&peer, "share_text", "Share text/URL");
+                    return;
+                }
+                self.queue_control(&peer, "share_text", ControlKind::ShareText(text));
             }
             Message::ShareUrl { url } => {
-                if !s.share { return; }
-                self.log(format!("opening shared URL {url}"));
-                if let Err(e) = open::that(&url) { self.log(format!("open url failed: {e}")); }
+                if !s.share {
+                    self.ack_feature_off(&peer, "share_url", "Share text/URL");
+                    return;
+                }
+                self.queue_control(&peer, "share_url", ControlKind::ShareUrl(url));
             }
             Message::FileOffer { transfer_id, name, size, .. } => {
                 if !s.files {
@@ -1094,12 +2430,20 @@ impl App {
                 }
             }
             Message::FileProgress { received, .. } => self.log(format!("peer received {received} bytes")),
-            Message::SmsListRequest {} => self.log("peer asked for SMS list — desktops have no SMS, ignoring"),
+            Message::SmsListRequest {} => {
+                self.log("peer asked for SMS list — desktops have no SMS");
+                self.send_ack(&peer, "sms_list_request", false,
+                    "this desktop has no SMS".into());
+            }
             Message::SmsList { threads } => {
                 self.log(format!("received {} SMS threads", threads.len()));
                 self.sms_threads = threads;
             }
-            Message::SmsSend { .. } => self.log("peer asked desktop to send SMS — not possible, ignoring"),
+            Message::SmsSend { .. } => {
+                self.log("peer asked desktop to send SMS — not possible");
+                self.send_ack(&peer, "sms_send", false,
+                    "this desktop cannot send SMS".into());
+            }
             Message::SmsReceived { address, body, .. } => {
                 if !s.sms { return; }
                 notify_native(&format!("SMS from {address}"), &body);
@@ -1113,56 +2457,70 @@ impl App {
                 self.media = Some((title, artist, playing, volume));
             }
             Message::MediaControl { action, value } => {
-                if !s.media { return; }
-                if let Err(e) = media_control(&action, value) { self.log(format!("media control failed: {e}")); }
+                if !s.media {
+                    self.ack_feature_off(&peer, "media_control", "Media control");
+                    return;
+                }
+                self.queue_control(&peer, "media_control",
+                    ControlKind::Media { action, value });
             }
             Message::RemoteInput { kind, x, y, dx, dy, button, key, text } => {
-                if !s.remote_input { return; }
-                if let Err(e) = apply_remote_input(&kind, x, y, dx, dy, &button, &key, &text) {
-                    self.log(format!("remote input failed: {e}"));
+                if !s.remote_input {
+                    self.ack_feature_off(&peer, "remote_input", "Remote mouse/keyboard");
+                    return;
                 }
+                self.queue_control(&peer, "remote_input", ControlKind::RemoteInput {
+                    kind, x, y, dx, dy, button, key, text,
+                });
             }
             Message::Presentation { action } => {
-                if !s.presentation { return; }
-                if let Err(e) = apply_presentation(&action) { self.log(format!("presentation failed: {e}")); }
+                if !s.presentation {
+                    self.ack_feature_off(&peer, "presentation", "Presentation remote");
+                    return;
+                }
+                self.queue_control(&peer, "presentation",
+                    ControlKind::Presentation(action));
             }
             Message::FindPhone { ring } => {
-                if !s.find { return; }
-                if ring {
-                    notify_native("Find my desktop", "Your phone is looking for this computer");
-                    self.log("find-my-desktop ring received");
+                if !s.find {
+                    self.ack_feature_off(&peer, "find_phone", "Find my desktop");
+                    return;
                 }
+                self.queue_control(&peer, "find_phone", ControlKind::FindPhone(ring));
             }
             Message::RunCommand { name } => {
-                if !s.run_commands { self.log(format!("run_command '{name}' blocked (feature off)")); return; }
-                match self.cfg.commands.iter().find(|c| c.name == name).cloned() {
-                    Some(c) => {
-                        self.log(format!("running allowlisted command '{}': {}", c.name, c.command));
-                        #[cfg(windows)]
-                        let spawned = std::process::Command::new("cmd").args(["/C", &c.command]).spawn();
-                        #[cfg(not(windows))]
-                        let spawned = std::process::Command::new("sh").args(["-c", &c.command]).spawn();
-                        if let Err(e) = spawned { self.log(format!("command failed to start: {e}")); }
-                    }
-                    None => self.log(format!("run_command '{name}' rejected — not in your allowlist")),
+                if !s.run_commands {
+                    self.ack_feature_off(&peer, "run_command", "Run commands");
+                    return;
                 }
+                let command = self.cfg.commands.iter()
+                    .find(|c| c.name == name).map(|c| c.command.clone());
+                if command.is_some() {
+                    self.log(format!("running allowlisted command '{name}'"));
+                }
+                self.queue_control(&peer, "run_command",
+                    ControlKind::RunCommand { name, command });
             }
             Message::CommandList { names } => {
                 self.devices.entry(peer).or_default().command_names = names;
             }
             Message::Lock {} => {
-                if !s.lock_remote { return; }
-                match lock_desktop() {
-                    Ok(()) => self.log("desktop locked by peer"),
-                    Err(e) => self.log(format!("lock failed: {e}")),
+                if !s.lock_remote {
+                    self.ack_feature_off(&peer, "lock", "Lock this desktop");
+                    return;
                 }
+                self.queue_control(&peer, "lock", ControlKind::Lock);
             }
             Message::Connectivity { signal, network } => {
                 self.devices.entry(peer).or_default().connectivity =
                     if signal >= 0 { format!("{network} ({signal})") } else { network };
             }
             Message::FilesListRequest { path } => {
-                if !s.files { return; }
+                if !s.files {
+                    self.ack_feature_off(&peer, "files_list", "File transfer & browsing");
+                    self.send_to(&peer, &Message::FilesList { path, entries: Vec::new() });
+                    return;
+                }
                 self.serve_files_list(&peer, &path);
             }
             Message::FilesList { path, entries } => {
@@ -1170,23 +2528,42 @@ impl App {
                 self.remote_entries = entries;
             }
             Message::FilesDownload { path } => {
-                if !s.files { return; }
+                if !s.files {
+                    self.ack_feature_off(&peer, "files_download", "File transfer & browsing");
+                    return;
+                }
                 if self.cfg.shared_folder.is_empty() {
                     self.log("files_download rejected: no shared folder configured");
+                    self.send_ack(&peer, "files_download", false,
+                        "no shared folder is configured on this desktop".into());
                     return;
                 }
                 match safe_join(std::path::Path::new(&self.cfg.shared_folder), &path) {
-                    Ok(full) if full.is_file() => self.start_file_send(&peer, full),
-                    Ok(_) => self.log(format!("files_download '{path}' is not a file")),
-                    Err(e) => self.log(format!("files_download '{path}' rejected: {e}")),
+                    Ok(full) if full.is_file() => {
+                        self.start_file_send(&peer, full);
+                        self.send_ack(&peer, "files_download", true, "sending file".into());
+                    }
+                    Ok(_) => {
+                        self.log(format!("files_download '{path}' is not a file"));
+                        self.send_ack(&peer, "files_download", false,
+                            format!("'{path}' is not a file"));
+                    }
+                    Err(e) => {
+                        self.log(format!("files_download '{path}' rejected: {e}"));
+                        self.send_ack(&peer, "files_download", false,
+                            format!("'{path}' rejected: {e}"));
+                    }
                 }
             }
             Message::ScreenStart { width, height, quality } => {
                 if !s.screen_share {
-                    self.log("screen_start rejected (screen sharing off in Settings)");
+                    self.ack_feature_off(&peer, "screen_start", "Share this desktop's screen");
                     return;
                 }
-                self.start_sharing(&peer, width, height, quality);
+                match self.start_sharing(&peer, width, height, quality) {
+                    Ok(m) => self.send_ack(&peer, "screen_start", true, m),
+                    Err(e) => self.send_ack(&peer, "screen_start", false, e),
+                }
             }
             Message::ScreenStop {} => {
                 self.stop_sharing();
@@ -1209,27 +2586,56 @@ impl App {
                 }
             }
             Message::ScreenInput { kind, x, y, x2: _, y2: _, text, key } => {
-                if !s.screen_share { return; }
+                if !s.screen_share {
+                    self.ack_feature_off(&peer, "screen_input", "Share this desktop's screen");
+                    return;
+                }
                 // Coordinates may be normalized 0..1 or pixels of the shared frame.
                 let (sw, sh) = (self.share_dims.0 as f64, self.share_dims.1 as f64);
                 let px = if x <= 1.0 { x * sw } else { x };
                 let py = if y <= 1.0 { y * sh } else { y };
-                let r = match kind.as_str() {
-                    "tap" => apply_remote_input("mouse_click", px, py, 0.0, 0.0, "left", "", ""),
-                    "swipe" => apply_remote_input("mouse_move", px, py, 0.0, 0.0, "", "", ""),
-                    "key" => apply_remote_input("key", 0.0, 0.0, 0.0, 0.0, "", &key, ""),
-                    "text" => apply_remote_input("text", 0.0, 0.0, 0.0, 0.0, "", "", &text),
-                    "back" => apply_remote_input("key", 0.0, 0.0, 0.0, 0.0, "", "escape", ""),
-                    "home" | "recents" => Err(format!("'{kind}' has no desktop equivalent")),
-                    other => Err(format!("unknown screen_input kind {other}")),
+                let remote = |kind: &str, x: f64, y: f64, button: &str, key: String, text: String| {
+                    ControlKind::RemoteInput {
+                        kind: kind.to_string(), x, y, dx: 0.0, dy: 0.0,
+                        button: button.to_string(), key, text,
+                    }
                 };
-                if let Err(e) = r { self.log(format!("screen input: {e}")); }
+                let job = match kind.as_str() {
+                    "tap" => Some(remote("mouse_click", px, py, "left", String::new(), String::new())),
+                    "swipe" => Some(remote("mouse_move", px, py, "", String::new(), String::new())),
+                    "key" => Some(remote("key", 0.0, 0.0, "", key, String::new())),
+                    "text" => Some(remote("text", 0.0, 0.0, "", String::new(), text)),
+                    "back" => Some(remote("key", 0.0, 0.0, "", "escape".into(), String::new())),
+                    "home" | "recents" => {
+                        self.send_ack(&peer, "screen_input", false,
+                            format!("'{kind}' has no desktop equivalent"));
+                        None
+                    }
+                    other => {
+                        self.send_ack(&peer, "screen_input", false,
+                            format!("unknown screen_input kind {other}"));
+                        None
+                    }
+                };
+                if let Some(job) = job {
+                    self.queue_control(&peer, "screen_input", job);
+                }
             }
             Message::SettingsSync { settings } => {
                 self.log(format!("peer settings_sync received (not auto-applied): {settings}"));
             }
             Message::Capabilities { features } => {
                 self.devices.entry(peer).or_default().capabilities = features;
+            }
+            Message::ActionResult { action, ok, message } => {
+                self.last_action_result = format!(
+                    "{action}: {} — {message}",
+                    if ok { "ok" } else { "FAILED" }
+                );
+                self.log(format!(
+                    "peer action_result {action} {}: {message}",
+                    if ok { "ok" } else { "FAILED" }
+                ));
             }
         }
     }
@@ -1247,6 +2653,8 @@ impl App {
         if self.cfg.shared_folder.is_empty() {
             self.send_to(peer, &Message::FilesList { path: path.into(), entries: Vec::new() });
             self.log("files_list_request: no shared folder configured (sent empty list)");
+            self.send_ack(peer, "files_list", false,
+                "no shared folder is configured on this desktop".into());
             return;
         }
         let base = std::path::Path::new(&self.cfg.shared_folder).to_path_buf();
@@ -1269,27 +2677,37 @@ impl App {
             Err(e) => {
                 self.log(format!("files_list_request '{path}' rejected: {e}"));
                 self.send_to(peer, &Message::FilesList { path: path.into(), entries: Vec::new() });
+                self.send_ack(peer, "files_list", false, format!("'{path}' rejected: {e}"));
             }
         }
     }
 
-    fn start_sharing(&mut self, peer: &str, width: u32, _height: u32, quality: u32) {
+    fn start_sharing(
+        &mut self,
+        peer: &str,
+        width: u32,
+        _height: u32,
+        quality: u32,
+    ) -> std::result::Result<String, String> {
         self.stop_sharing();
-        if let Some(conn) = self.conns.get(peer).cloned() {
-            // Probe capture first so errors surface immediately in the UI.
-            match capture_screen() {
-                Ok((w, h, _)) => {
-                    self.share_dims = (w, h);
-                    self.screen_error.clear();
-                    let stop = Arc::new(AtomicBool::new(false));
-                    self.share_stop = Some(stop.clone());
-                    start_screen_share(conn, width, quality, stop, self.tx.clone());
-                    self.log(format!("sharing desktop screen ({w}x{h})"));
-                }
-                Err(e) => {
-                    self.screen_error = e.clone();
-                    self.log(format!("cannot share screen: {e}"));
-                }
+        let Some(conn) = self.conns.get(peer).cloned() else {
+            return Err("not connected".into());
+        };
+        // Probe capture first so errors surface immediately in the UI.
+        match capture_screen() {
+            Ok((w, h, _)) => {
+                self.share_dims = (w, h);
+                self.screen_error.clear();
+                let stop = Arc::new(AtomicBool::new(false));
+                self.share_stop = Some(stop.clone());
+                start_screen_share(conn, width, quality, stop, self.tx.clone());
+                self.log(format!("sharing desktop screen ({w}x{h})"));
+                Ok(format!("sharing desktop screen ({w}x{h})"))
+            }
+            Err(e) => {
+                self.screen_error = e.clone();
+                self.log(format!("cannot share screen: {e}"));
+                Err(e)
             }
         }
     }
@@ -1299,11 +2717,26 @@ impl App {
         }
     }
 
-    fn periodic(&mut self) {
-        // Clipboard watch -> sync to paired peers.
-        if self.cfg.settings.clipboard && self.last_clip_poll.elapsed() > Duration::from_millis(900) {
+    /// Returns true if it did anything (clipboard/battery/config).
+    /// Timers only run while paired: clipboard poll every 2s (wl-paste /
+    /// xclip with a timeout, on the UI thread but bounded), battery send
+    /// every 60s from the cache, config serialize-check throttled to 2s.
+    fn periodic(&mut self) -> bool {
+        let mut activity = false;
+        let paired = self.paired_any();
+        if paired && !self.was_paired {
+            // Baseline on pairing so pre-existing clipboard content is not
+            // synced as if it had just been copied.
+            self.last_clip = clipboard_get_result(Duration::from_millis(300)).unwrap_or_default();
             self.last_clip_poll = Instant::now();
-            if let Some(text) = clipboard_get() {
+        }
+        self.was_paired = paired;
+        if paired
+            && self.cfg.settings.clipboard
+            && self.last_clip_poll.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_clip_poll = Instant::now();
+            if let Ok(text) = clipboard_get_result(Duration::from_millis(400)) {
                 if !text.is_empty() && text != self.last_clip {
                     self.last_clip = text.clone();
                     let peers: Vec<String> = self.conns.values()
@@ -1312,37 +2745,65 @@ impl App {
                     for p in peers {
                         self.send_to(&p, &Message::Clipboard { text: text.clone() });
                     }
+                    activity = true;
                 }
             }
         }
-        if self.last_battery_send.elapsed() > Duration::from_secs(60) {
+        if paired && self.last_battery_send.elapsed() >= Duration::from_secs(60) {
             self.last_battery_send = Instant::now();
-            if let Some((level, charging)) = battery_status() {
+            if let Some((level, charging)) = self.cached_battery() {
                 let peers: Vec<String> = self.conns.values()
                     .filter(|c| c.paired.load(Ordering::SeqCst))
                     .map(|c| c.peer_id.clone()).collect();
                 for p in peers { self.send_to(&p, &Message::Battery { level, charging }); }
+                activity = true;
             }
         }
-        // Persist config if anything changed (settings, commands, folders).
-        let json = serde_json::to_string(&self.cfg).unwrap_or_default();
-        if json != self.last_cfg_json {
-            self.last_cfg_json = json;
-            self.cfg.save(&self.cfg_path);
+        // Persist config if anything changed (settings, commands, folders),
+        // checked at most every 2s instead of serializing every frame.
+        // on_exit saves unconditionally, so nothing is lost on close.
+        if self.last_cfg_check.elapsed() >= Duration::from_secs(2) {
+            self.last_cfg_check = Instant::now();
+            let json = serde_json::to_string(&self.cfg).unwrap_or_default();
+            if json != self.last_cfg_json {
+                self.last_cfg_json = json;
+                self.cfg.save(&self.cfg_path);
+                activity = true;
+            }
         }
+        activity
     }
 }
 
 // ------------------------------------------------------------------ UI
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cfg.save(&self.cfg_path);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         self.frames += 1;
-        self.poll_events(ctx);
-        self.periodic();
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let _activity = self.poll_events(ctx);
+        let _periodic_activity = self.periodic();
+        // Event-driven repaint: network/control threads wake egui via
+        // EventTx, input wakes it natively. Timers are only for periodic
+        // work — 1s while paired (clipboard/battery/config), 5s idle
+        // (device online/offline labels, config-save fallback) — instead
+        // of the old unconditional 250ms repaint that kept the Pi busy.
+        if self.screenshot_path.is_some() && !self.screenshot_done {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if !self.pending_events.is_empty() {
+            // Frame budget left events queued: continue next frame.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.paired_any() || self.pending_pair.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
 
         // Screenshot hook for docs/CI: GLASSCONNECT_SCREENSHOT=/path.png
-        if let Ok(path) = std::env::var("GLASSCONNECT_SCREENSHOT") {
+        if let Some(path) = self.screenshot_path.clone() {
             // In CI auto-accept mode wait until paired+probed so the shot
             // shows the live paired UI; standalone docs shot at frame 90.
             let ready = self.frames >= 90 && (!auto_accept() || !self.ci_probed.is_empty());
@@ -1380,7 +2841,7 @@ impl eframe::App for App {
                             .color(egui::Color32::WHITE).strong());
                     });
                 ui.label(format!("{} · port {}", self.cfg.name, self.cfg.port));
-                if let Some((level, charging)) = battery_status() {
+                if let Some((level, charging)) = self.cached_battery() {
                     ui.label(format!("battery {level}%{}", if charging { " charging" } else { "" }));
                 }
                 let paired_n = self.conns.values()
@@ -1458,6 +2919,8 @@ impl eframe::App for App {
             if ids.is_empty() {
                 ui.label("No devices discovered yet. Open GlassConnect on your phone on the same Wi-Fi, or connect by IP below.");
             }
+            let trusted_ids: HashSet<String> =
+                self.trusted.lock().unwrap().devices.keys().cloned().collect();
             for id in ids {
                 let d = self.devices.get(&id).cloned().unwrap_or_default();
                 let connected = self.conns.contains_key(&id);
@@ -1468,7 +2931,7 @@ impl eframe::App for App {
                     if ui.selectable_label(selected, format!("{} ({})", d.name, d.device_type)).clicked() {
                         self.selected = Some(id.clone());
                     }
-                    let is_trusted_dev = self.trusted.lock().unwrap().devices.contains_key(&id);
+                    let is_trusted_dev = trusted_ids.contains(&id);
                     if connected && paired {
                         ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "● paired & connected");
                     } else if connected {
@@ -1497,7 +2960,7 @@ impl eframe::App for App {
                         } else if ui.button("Disconnect").clicked() {
                             if let Some(c) = self.conns.get(&id) { c.shutdown(); }
                         }
-                        let is_trusted = self.trusted.lock().unwrap().devices.contains_key(&id);
+                        let is_trusted = trusted_ids.contains(&id);
                         if is_trusted && ui.button("Unpair").clicked() {
                             let mut t = self.trusted.lock().unwrap();
                             t.untrust(&id);
@@ -1543,6 +3006,17 @@ impl eframe::App for App {
                 });
             });
         });
+
+        let frame_ms = frame_start.elapsed().as_millis();
+        if frame_ms > 100
+            && self.last_slow_frame_log
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true)
+        {
+            self.last_slow_frame_log = Some(Instant::now());
+            self.log(format!("slow frame: {frame_ms}ms on the UI thread"));
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1581,6 +3055,9 @@ impl App {
         }
         let peer = conn.peer_id.clone();
         ui.heading(&conn.name);
+        if !self.last_action_result.is_empty() {
+            ui.label(format!("last action result: {}", self.last_action_result));
+        }
         if let Some(d) = self.devices.get(&peer) {
             if !d.capabilities.is_empty() {
                 ui.label(format!("features: {}", d.capabilities.join(", ")));
@@ -1636,7 +3113,7 @@ impl App {
                 }
                 if self.share_stop.is_none() {
                     if ui.button("Share this desktop").clicked() {
-                        self.start_sharing(&peer, 1280, 720, 65);
+                        let _ = self.start_sharing(&peer, 1280, 720, 65);
                     }
                 } else if ui.button("Stop sharing desktop").clicked() {
                     self.stop_sharing();
@@ -1945,13 +3422,13 @@ impl App {
             ui.separator();
             if ui.button("Copy diagnostics").clicked() {
                 let diag = format!(
-                    "GlassConnect {VERSION}\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\nplayerctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
+                    "GlassConnect {VERSION}\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\ntools: playerctl={} ydotool={} wtype={} wl-copy={} wl-paste={} wpctl={} loginctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
                     self.cfg.name, self.cfg.id, self.cfg.port,
                     self.cfg_path.display(),
                     self.trusted.lock().unwrap().devices.keys().collect::<Vec<_>>(),
                     self.conns.keys().collect::<Vec<_>>(),
                     self.devices.keys().collect::<Vec<_>>(),
-                    battery_status(), which("playerctl"),
+                    battery_status(), which("playerctl"), which("ydotool"), which("wtype"), which("wl-copy"), which("wl-paste"), which("wpctl"), which("loginctl"),
                     std::env::var("DISPLAY").ok(), std::env::var("WAYLAND_DISPLAY").ok(),
                     self.log.iter().rev().take(20).cloned().collect::<Vec<_>>().join("\n"),
                 );
@@ -2067,6 +3544,16 @@ fn self_test() -> i32 {
             && g.is_paired()
     };
     check("pairing-gate-asymmetric-trust", gate_ok);
+    let ack_ok = {
+        let ack = Message::ActionResult {
+            action: "lock".into(), ok: false, message: "no locker".into(),
+        };
+        serde_json::to_string(&ack)
+            .map(|j| j.contains(r#""type":"action_result""#)
+                && serde_json::from_str::<Message>(&j).map(|m| m == ack).unwrap_or(false))
+            .unwrap_or(false)
+    };
+    check("action-result-ack", ack_ok);
     if failures == 0 {
         println!("SELF-TEST OK");
         0
@@ -2124,11 +3611,314 @@ fn main() {
             visuals.popup_shadow = egui::Shadow::NONE;
             visuals.window_rounding = egui::Rounding::same(4.0);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(cc.egui_ctx.clone())))
         }),
     );
     if let Err(e) = result {
         eprintln!("glassconnect failed to start: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn programs(cmds: &[CmdSpec]) -> Vec<&str> {
+        cmds.iter().map(|c| c[0].as_str()).collect()
+    }
+    fn attempt_methods(attempts: &[InputAttempt]) -> Vec<String> {
+        attempts
+            .iter()
+            .map(|a| match a {
+                InputAttempt::Cmds(method, _) => method.clone(),
+                InputAttempt::Enigo => "enigo".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lock_candidates_order_and_session() {
+        let c = lock_candidates(Some("3"));
+        assert_eq!(c[0].0, spec(&["loginctl", "lock-session", "3"]));
+        assert!(!c[0].1, "loginctl exits, must be waited on");
+        assert_eq!(c[1].0, spec(&["loginctl", "lock-sessions"]));
+        assert!(c.iter().any(|(cmd, _)| cmd.iter().any(|a| a.contains("org.freedesktop.ScreenSaver"))));
+        assert!(c.iter().any(|(cmd, _)| cmd == &spec(&["xdg-screensaver", "lock"])));
+        let sway = c.iter().find(|(cmd, _)| cmd[0] == "swaylock").unwrap();
+        assert!(sway.1, "swaylock stays running until unlock: spawn-check only");
+        // No session id: plain lock-session, no empty arg.
+        assert_eq!(lock_candidates(None)[0].0, spec(&["loginctl", "lock-session"]));
+        assert_eq!(lock_candidates(Some(""))[0].0, spec(&["loginctl", "lock-session"]));
+    }
+
+    #[test]
+    fn media_candidates_dispatch() {
+        // Everything installed: playerctl first, then volume tools, then keys.
+        let v = media_candidates("volume_up", 0, true, true, true, true, true).unwrap();
+        assert_eq!(programs(&v), ["playerctl", "wpctl", "pactl", "ydotool", "wtype"]);
+        assert_eq!(v[1], spec(&["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]));
+        // No playerctl: prev falls to ydotool/wtype media keys.
+        let v = media_candidates("prev", 0, false, true, true, true, true).unwrap();
+        assert_eq!(programs(&v), ["ydotool", "wtype"]);
+        assert_eq!(v[0], ydotool_key_spec(165));
+        assert_eq!(v[1], spec(&["wtype", "-k", "XF86AudioPrev"]));
+        // play_pause via playerctl.
+        let v = media_candidates("play_pause", 0, true, false, false, false, false).unwrap();
+        assert_eq!(v, vec![spec(&["playerctl", "play-pause"])]);
+        // set_volume clamps and has no key fallback.
+        let v = media_candidates("set_volume", 150, true, true, false, true, true).unwrap();
+        assert_eq!(programs(&v), ["playerctl", "wpctl"]);
+        assert_eq!(v[0][2], "1.00");
+        assert_eq!(v[1][3], "100%");
+        // Nothing installed: empty (caller adds enigo + install hint).
+        assert!(media_candidates("next", 0, false, false, false, false, false)
+            .unwrap()
+            .is_empty());
+        assert!(media_candidates("bogus", 0, true, true, true, true, true).is_err());
+    }
+
+    #[test]
+    fn input_command_builders() {
+        assert_eq!(ydotool_move_spec(-5, 7, false),
+            spec(&["ydotool", "mousemove", "--", "-5", "7"]));
+        assert_eq!(ydotool_move_spec(100, 200, true),
+            spec(&["ydotool", "mousemove", "--absolute", "--", "100", "200"]));
+        assert_eq!(ydotool_click_spec("left"), spec(&["ydotool", "click", "0xC0"]));
+        assert_eq!(ydotool_click_spec("right"), spec(&["ydotool", "click", "0xC1"]));
+        assert_eq!(ydotool_click_spec("middle"), spec(&["ydotool", "click", "0xC2"]));
+        assert_eq!(ydotool_key_code("enter"), Some(28));
+        assert_eq!(ydotool_key_code("Escape"), Some(1));
+        assert_eq!(ydotool_key_code("f5"), Some(63));
+        assert_eq!(ydotool_key_code("nope"), None);
+        assert_eq!(ydotool_key_spec(28), spec(&["ydotool", "key", "28:1", "28:0"]));
+        assert_eq!(ydotool_type_spec("-hi"), spec(&["ydotool", "type", "--", "-hi"]));
+        assert_eq!(wtype_text_spec("hi"), spec(&["wtype", "--", "hi"]));
+        assert_eq!(wtype_key_spec("enter"), Some(spec(&["wtype", "-k", "Return"])));
+        assert_eq!(wtype_key_spec("page_down"), Some(spec(&["wtype", "-k", "Next"])));
+        assert_eq!(presentation_key("next"), Some("right"));
+        assert_eq!(presentation_key("start"), Some("f5"));
+        assert_eq!(presentation_key("bogus"), None);
+    }
+
+    #[test]
+    fn remote_input_attempt_ordering() {
+        // Wayland mousepad: ydotool first, enigo last.
+        let a = remote_input_attempts("mouse_move", 0.0, 0.0, 5, -3, "", "", "",
+            true, true, true).unwrap();
+        assert_eq!(attempt_methods(&a), ["ydotool mousemove", "enigo"]);
+        // Wayland text: wtype before ydotool type.
+        let a = remote_input_attempts("text", 0.0, 0.0, 0, 0, "", "", "hi",
+            true, true, true).unwrap();
+        assert_eq!(attempt_methods(&a), ["wtype", "ydotool type", "enigo"]);
+        // X11: enigo first.
+        let a = remote_input_attempts("key", 0.0, 0.0, 0, 0, "", "enter", "",
+            false, true, false).unwrap();
+        assert_eq!(attempt_methods(&a), ["enigo", "ydotool key"]);
+        // No tools on Wayland: enigo only (error will carry the setup hint).
+        let a = remote_input_attempts("mouse_click", 0.0, 0.0, 0, 0, "left", "", "",
+            true, false, false).unwrap();
+        assert_eq!(attempt_methods(&a), ["enigo"]);
+        assert!(remote_input_attempts("key", 0.0, 0.0, 0, 0, "", "nope", "",
+            true, true, true).is_err());
+        assert!(remote_input_attempts("bogus", 0.0, 0.0, 0, 0, "", "", "",
+            true, true, true).is_err());
+    }
+
+    #[test]
+    fn mousepad_scaling_accumulates() {
+        // Slow drags: sub-pixel deltas accumulate instead of rounding away.
+        let ((x, y), rem) = scale_delta(0.4, 0.0, (0.0, 0.0));
+        assert_eq!((x, y), (0, 0));
+        let ((x, _), rem) = scale_delta(0.4, 0.0, rem);
+        assert_eq!(x, 1); // 0.4*1.5 + 0.6 = 1.2
+        assert!(rem.0 > 0.0 && rem.0 < 1.0);
+        let ((x, y), _) = scale_delta(10.0, -10.0, (0.0, 0.0));
+        assert_eq!((x, y), (15, -15));
+    }
+
+    #[test]
+    fn share_url_validation() {
+        assert_eq!(validate_share_url(" https://example.com/x?y=1 ").unwrap(),
+            "https://example.com/x?y=1");
+        assert!(validate_share_url("http://192.168.1.5:8080/").is_ok());
+        assert!(validate_share_url("HTTPS://Example.COM").is_ok());
+        assert!(validate_share_url("file:///etc/passwd").is_err());
+        assert!(validate_share_url("javascript:alert(1)").is_err());
+        assert!(validate_share_url("https://").is_err());
+        assert!(validate_share_url("https://exa mple.com").is_err());
+        assert!(validate_share_url("").is_err());
+        assert_eq!(share_url_spec("https://e.com", "linux"),
+            spec(&["xdg-open", "https://e.com"]));
+        assert_eq!(share_url_spec("https://e.com", "macos"),
+            spec(&["open", "https://e.com"]));
+    }
+
+    #[test]
+    fn clipboard_and_command_specs() {
+        assert_eq!(clipboard_copy_spec("wl-copy"),
+            Some(spec(&["wl-copy", "--foreground"])));
+        assert_eq!(clipboard_paste_spec("wl-paste"),
+            Some(spec(&["wl-paste", "--no-newline"])));
+        assert_eq!(clipboard_copy_spec("xclip"),
+            Some(spec(&["xclip", "-selection", "clipboard", "-i"])));
+        assert_eq!(clipboard_paste_spec("xsel"),
+            Some(spec(&["xsel", "--clipboard", "--output"])));
+        assert_eq!(clipboard_copy_spec("bogus"), None);
+        assert_eq!(run_command_spec("echo hi", false), spec(&["sh", "-c", "echo hi"]));
+        assert_eq!(run_command_spec("echo hi", true), spec(&["cmd", "/C", "echo hi"]));
+    }
+
+    #[test]
+    fn remote_ack_throttle() {
+        let t0 = Instant::now();
+        assert!(should_ack_remote(None, t0, true, None));
+        // Success acks at most 1/sec.
+        assert!(!should_ack_remote(Some(t0), t0 + Duration::from_millis(500), true, Some(true)));
+        assert!(should_ack_remote(Some(t0), t0 + Duration::from_secs(1), true, Some(true)));
+        // Error right after success goes immediately; repeated errors throttle.
+        assert!(should_ack_remote(Some(t0), t0 + Duration::from_millis(100), false, Some(true)));
+        assert!(!should_ack_remote(Some(t0), t0 + Duration::from_millis(100), false, Some(false)));
+    }
+
+    #[test]
+    fn coalesce_remote_moves() {
+        let mv = |dx: f64, dy: f64| {
+            Event::Msg("peer".into(), 1, Message::RemoteInput {
+                kind: "mouse_move".into(), x: 0.0, y: 0.0, dx, dy,
+                button: String::new(), key: String::new(), text: String::new(),
+            })
+        };
+        let mut back = mv(3.0, 4.0);
+        assert!(try_merge_remote_move(&mut back, &mv(1.0, -2.0)));
+        match &back {
+            Event::Msg(_, _, Message::RemoteInput { dx, dy, .. }) => {
+                assert_eq!((*dx, *dy), (4.0, 2.0));
+            }
+            _ => panic!("unexpected event"),
+        }
+        // Different peer / non-move events never merge.
+        let other = Event::Msg("other".into(), 1, Message::RemoteInput {
+            kind: "mouse_move".into(), x: 0.0, y: 0.0, dx: 1.0, dy: 1.0,
+            button: String::new(), key: String::new(), text: String::new(),
+        });
+        assert!(!try_merge_remote_move(&mut back, &other));
+        assert!(!try_merge_remote_move(&mut back, &Event::Log("x".into())));
+    }
+
+    fn test_conn(peer: &str) -> (ConnHandle, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        accepted.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (
+            ConnHandle {
+                conn_id: 1,
+                is_initiator: true,
+                peer_id: peer.to_string(),
+                name: "Phone".into(),
+                device_type: "phone".into(),
+                pubkey: String::new(),
+                pairing_code: String::new(),
+                trust: "trusted".into(),
+                paired: Arc::new(AtomicBool::new(true)),
+                sender: Arc::new(Mutex::new((stream, CryptoHalf::new([0u8; 32], 0)))),
+                addr: String::new(),
+            },
+            accepted,
+        )
+    }
+
+    #[test]
+    fn ack_via_sends_action_result() {
+        let (conn, mut accepted) = test_conn("peer");
+        ack_via(&conn, "lock", &Err("no locker installed".to_string()));
+        let wire = read_frame(&mut accepted).unwrap();
+        let plain = CryptoHalf::new([0u8; 32], 0).decrypt(&wire).unwrap();
+        let msg: Message = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            msg,
+            Message::ActionResult {
+                action: "lock".into(),
+                ok: false,
+                message: "no locker installed".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn merge_control_moves() {
+        let (conn, _accepted) = test_conn("peer");
+        let job = |dx: f64, dy: f64| ControlJob {
+            conn: conn.clone(),
+            action: "remote_input".into(),
+            kind: ControlKind::RemoteInput {
+                kind: "mouse_move".into(), x: 0.0, y: 0.0, dx, dy,
+                button: String::new(), key: String::new(), text: String::new(),
+            },
+        };
+        let mut first = job(2.0, 3.0);
+        assert!(merge_control_move(&mut first, &job(1.0, -1.0)));
+        match &first.kind {
+            ControlKind::RemoteInput { dx, dy, .. } => assert_eq!((*dx, *dy), (3.0, 2.0)),
+            _ => panic!("unexpected kind"),
+        }
+        let click = ControlJob {
+            conn: conn.clone(),
+            action: "remote_input".into(),
+            kind: ControlKind::RemoteInput {
+                kind: "mouse_click".into(), x: 0.0, y: 0.0, dx: 0.0, dy: 0.0,
+                button: "left".into(), key: String::new(), text: String::new(),
+            },
+        };
+        assert!(!merge_control_move(&mut first, &click));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_checked_and_spawn_brief() {
+        let ok = run_checked(&spec(&["sh", "-c", "echo hello"]), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(ok.trim(), "hello");
+        let err = run_checked(
+            &spec(&["sh", "-c", "echo boom >&2; exit 3"]),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        assert!(err.contains("exit"), "{err}");
+        let err = run_checked(&spec(&["sh", "-c", "sleep 5"]), Duration::from_millis(150))
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let err = run_checked(
+            &spec(&["glassconnect-no-such-program-xyz"]),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        // Still running after grace = started (lockers, user commands).
+        assert!(spawn_brief(&spec(&["sh", "-c", "sleep 0.3"]),
+            Duration::from_millis(50), None).is_ok());
+        // Immediate failure is an error with stderr.
+        let err = spawn_brief(&spec(&["sh", "-c", "echo nope >&2; exit 1"]),
+            Duration::from_secs(2), None).unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_path_checks_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir()
+            .join(format!("glassconnect-which-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("mytool");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        assert!(!find_in_path("mytool", [dir.clone()].into_iter()),
+            "non-executable file must not count");
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(find_in_path("mytool", [dir.clone()].into_iter()));
+        assert!(!find_in_path("absent-tool", [dir.clone()].into_iter()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

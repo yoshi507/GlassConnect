@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version tag, e.g. v0.2.2"
+        description: "Version tag, e.g. v0.2.3"
         required: true
-        default: "v0.2.2"
+        default: "v0.2.3"
 env:
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 permissions:
@@ -139,7 +139,7 @@ jobs:
           [ "$DIGEST" = "58f3e5ad53a8eddb775ab539b532cb54a8752ac1144d53af8af4e6e99d18af37" ] || { echo "signing cert changed! install-over would break"; exit 1; }
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
           "$AAPT" dump badging "GlassConnect-v${VERSION}.apk" | head -1 | tee badging.txt
-          grep -q "versionCode='4'" badging.txt && grep -q "versionName='0.2.2'" badging.txt
+          grep -q "versionCode='5'" badging.txt && grep -q "versionName='0.2.3'" badging.txt
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

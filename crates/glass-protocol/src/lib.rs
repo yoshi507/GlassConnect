@@ -541,6 +541,13 @@ msg! {
     ScreenInput => "screen_input" { kind: String, x: f64, y: f64, x2: f64, y2: f64, text: String, key: String },
     SettingsSync => "settings_sync" { settings: serde_json::Value },
     Capabilities => "capabilities" { features: Vec<String> },
+    // Acknowledgement for a control action (lock, clipboard, share_text,
+    // share_url, media_control, remote_input, presentation, find_phone,
+    // run_command, ping, …). `ok=false` carries a plain-language reason in
+    // `message` so the sender can show why nothing happened instead of
+    // failing silently. Remote-input acks are throttled/coalesced by the
+    // sender (at most ~1/sec, errors first).
+    ActionResult => "action_result" { action: String, ok: bool, message: String },
 }
 
 // ---------------------------------------------------------------- discovery
@@ -858,6 +865,26 @@ mod tests {
         // Tolerant: missing optional fields default.
         let p: Message = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
         assert_eq!(p, Message::Ping { msg: String::new() });
+        // action_result wire shape (Android must match exactly).
+        let ack = Message::ActionResult {
+            action: "lock".into(),
+            ok: false,
+            message: "lock is turned off in Settings".into(),
+        };
+        let j = serde_json::to_string(&ack).unwrap();
+        assert_eq!(
+            j,
+            r#"{"type":"action_result","action":"lock","ok":false,"message":"lock is turned off in Settings"}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&j).unwrap(), ack);
+        assert_eq!(ack.type_name(), "action_result");
+        let bare: Message = serde_json::from_str(r#"{"type":"action_result"}"#).unwrap();
+        assert_eq!(
+            bare,
+            Message::ActionResult { action: String::new(), ok: false, message: String::new() }
+        );
+        assert!(!allowed_unpaired(&ack));
+        assert!(!is_announce_state(&ack));
         assert!(!allowed_unpaired(&p));
         assert!(allowed_unpaired(&Message::PairRequest { name: "x".into() }));
     }

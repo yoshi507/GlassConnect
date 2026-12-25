@@ -31,20 +31,21 @@ class GlassAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
     override fun onInterrupt() {}
 
-    private fun gesture(path: Path, durationMs: Long) {
+    private fun gesture(path: Path, durationMs: Long): Boolean {
         val stroke = GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(10, 2000))
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
-    fun tap(x: Float, y: Float) {
+    fun tap(x: Float, y: Float): Boolean {
         val p = Path().apply { moveTo(x, y) }
-        gesture(p, 60)
+        return gesture(p, 60)
     }
-    fun swipe(x: Float, y: Float, x2: Float, y2: Float) {
+    fun swipe(x: Float, y: Float, x2: Float, y2: Float): Boolean {
         val p = Path().apply { moveTo(x, y); lineTo(x2, y2) }
-        gesture(p, 280)
+        return gesture(p, 280)
     }
-    fun global(action: Int) { performGlobalAction(action) }
-    fun lock() { if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) }
+    fun global(action: Int): Boolean = performGlobalAction(action)
+    fun lock(): Boolean =
+        Build.VERSION.SDK_INT >= 28 && performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
 
     private fun focusedEditable(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null

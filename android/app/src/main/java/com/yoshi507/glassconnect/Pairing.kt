@@ -46,6 +46,9 @@ object Pairing {
         "connectivity", "media", "clipboard", "notification",
         "notification_dismiss", "sms_received", "screen_frame",
         "file_chunk", "file_progress", "remote_input", "screen_input",
+        // Acks are only meaningful for the live paired session that asked;
+        // never queue one to flush after a later pairing.
+        "action_result",
     )
 
     fun allowedUnpaired(type: String): Boolean = type in ALLOWED_UNPAIRED

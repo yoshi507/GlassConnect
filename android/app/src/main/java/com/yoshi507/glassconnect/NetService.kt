@@ -24,7 +24,11 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.widget.Toast
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -62,6 +66,18 @@ class NetService : Service() {
         const val PORT = 1717
         const val MULTICAST = "239.255.42.99"
         const val ACTION_STOP = "com.yoshi507.glassconnect.STOP"
+        // Ring state lives in the companion, not an instance: if the
+        // service is recreated while ringing, the new instance must still
+        // be able to stop the Ringtone the old one started (the old code
+        // held it per-instance, so "Stop phone ringing" could do nothing).
+        @Volatile private var sharedRingtone: android.media.Ringtone? = null
+        @Volatile private var sharedRinging = false
+        @Volatile private var ringGeneration = 0
+        /** Background streams/announces: suppressed sends are log-only. */
+        private val STREAM_TYPES = setOf("screen_frame", "file_chunk",
+            "file_progress", "media", "battery", "battery_alert",
+            "capabilities", "command_list", "connectivity", "notification",
+            "notification_dismiss", "sms_received", "action_result")
         fun start(context: Context) {
             androidx.core.content.ContextCompat.startForegroundService(
                 context, Intent(context, NetService::class.java))
@@ -80,6 +96,9 @@ class NetService : Service() {
         val socket: Socket, val out: DataOutputStream, val send: Crypto.Half,
         val initiator: Boolean,
         @Volatile var state: PairState,
+        /** Async (main-thread caller) send failures: type + plain reason.
+         *  Without this they were log-only and buttons looked dead. */
+        val onFailure: (String, String) -> Unit = { _, _ -> },
     ) {
         /** Mutual pairing only — local trust alone is never "paired". */
         val paired: Boolean get() = state == PairState.PAIRED
@@ -110,8 +129,8 @@ class NetService : Service() {
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 outbox.execute {
                     try { sendMsgBlocking(json) } catch (e: Exception) {
-                        AppState.log("send ${json.optString("type")} failed: " +
-                            (e.message ?: e.javaClass.simpleName))
+                        onFailure(json.optString("type"),
+                            e.message ?: e.javaClass.simpleName)
                     }
                 }
                 return
@@ -141,8 +160,10 @@ class NetService : Service() {
     @Volatile private var screenShare: ScreenShare? = null
     @Volatile private var screenPeer: String? = null
     @Volatile private var pointerX = 0.5f; @Volatile private var pointerY = 0.5f
-    @Volatile private var ringing = false
-    private var ringtone: android.media.Ringtone? = null
+    /** Toast/log throttling for acks and send failures (see AckGate). */
+    private val ackGate = AckGate()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var lastToast: Toast? = null
     @Volatile private var lastClipboardSent = ""
     @Volatile private var lastBatteryAlert = 100
 
@@ -232,6 +253,55 @@ class NetService : Service() {
     private fun updateNotification(text: String) {
         try { getSystemService(NotificationManager::class.java)?.notify(1, buildNotification(text)) }
         catch (_: Exception) {}
+    }
+
+    /**
+     * Visible feedback for every user action. Always posted to the main
+     * thread (handlers run on inbox/outbox threads); the previous toast is
+     * cancelled so "Sent — waiting…" is replaced by the ack toast instead
+     * of queueing behind it.
+     */
+    fun toast(text: String, long: Boolean = false) {
+        mainHandler.post {
+            try {
+                lastToast?.cancel()
+                lastToast = Toast.makeText(applicationContext, text,
+                    if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT)
+                    .also { it.show() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    /** Toast only if the gate allows it (repeat/stream failures throttled). */
+    private fun toastGated(result: ActionResult) {
+        if (ackGate.decide(result, SystemClock.uptimeMillis()).toast)
+            toast(result.format(), long = !result.ok)
+    }
+
+    /**
+     * Send an action_result ack back to the peer that asked. Discrete
+     * actions always ack ok/fail with a plain reason; pointer-stream
+     * successes stay silent and repeated stream failures are throttled.
+     * Never acks an action_result itself (that would ping-pong forever).
+     */
+    private fun ack(conn: Conn, action: String, outcome: Outcome) {
+        if (action == "action_result") return
+        val result = ActionResult(action, outcome.ok, outcome.message)
+        if (!ackGate.shouldSendAck(result, SystemClock.uptimeMillis())) return
+        if (!outcome.ok) AppState.log("✗ $action: ${outcome.message}")
+        sendTo(conn, ActionResult.build(action, outcome.ok, outcome.message))
+    }
+    private fun ack(conn: Conn, action: String, ok: Boolean, message: String) =
+        ack(conn, action, Outcome(ok, message))
+
+    /** Feature-toggle check that acks + toasts instead of silently returning. */
+    private fun featureOn(conn: Conn, action: String, feature: String): Boolean {
+        if (store.toggle(feature)) return true
+        val label = Store.FEATURES.firstOrNull { it.first == feature }?.second ?: feature
+        val outcome = Outcome.featureOff(label)
+        ack(conn, action, outcome)
+        toastGated(ActionResult(action, false, outcome.message))
+        return false
     }
 
     // ------------------------------------------------------------ discovery
@@ -445,7 +515,11 @@ class NetService : Service() {
                 Crypto.Half(key, if (initiator) 0 else 1),
                 initiator = initiator,
                 state = if (initiator) PairState.AWAITING_PEER_ACCEPT
-                        else PairState.AWAITING_PAIR_REQUEST)
+                        else PairState.AWAITING_PAIR_REQUEST,
+                onFailure = { type, reason ->
+                    AppState.log("send $type failed: $reason")
+                    toastGated(ActionResult(type, false, "send failed: $reason"))
+                })
             conn = c
             // Single-connection dedupe: if we already have a live socket to
             // this peer (simultaneous connect both ways), both ends keep
@@ -593,8 +667,33 @@ class NetService : Service() {
     }
 
     fun send(peerId: String, json: JSONObject): Boolean {
-        val conn = conns[peerId] ?: run { AppState.log("not connected"); return false }
+        val conn = conns[peerId] ?: run {
+            AppState.log("not connected — ${json.optString("type")} not sent")
+            toastGated(ActionResult(json.optString("type"), false,
+                "not connected — not sent"))
+            return false
+        }
         return sendTo(conn, json)
+    }
+
+    /**
+     * UI button send with immediate feedback: "Sent — waiting for
+     * desktop…" on the wire, a plain reason toast if it cannot go out.
+     * The desktop's action_result ack toast then replaces the Sent toast.
+     */
+    fun sendWithFeedback(peerId: String, json: JSONObject, label: String): Boolean {
+        val conn = conns[peerId] ?: run {
+            AppState.log("not connected — $label not sent")
+            toast("✗ $label: not connected — not sent", long = true)
+            return false
+        }
+        val wasPaired = conn.paired
+        val ok = sendTo(conn, json, userLabel = label)
+        if (ok && wasPaired) {
+            AppState.log("sent $label to ${conn.name} — waiting for desktop…")
+            toast("Sent $label — waiting for desktop…")
+        }
+        return ok
     }
 
     /**
@@ -603,11 +702,16 @@ class NetService : Service() {
      * (re-announced once paired), user-intent actions queue and flush on
      * pair_accept. Nothing feature-shaped reaches an unpaired peer.
      */
-    private fun sendTo(conn: Conn, json: JSONObject): Boolean {
+    private fun sendTo(conn: Conn, json: JSONObject, userLabel: String? = null): Boolean {
         val type = json.optString("type")
         return when (Pairing.gate(conn.state, type)) {
             Pairing.Gate.SEND -> try { conn.sendMsg(json); true } catch (e: Exception) {
-                AppState.log("send $type failed: ${e.message ?: e.javaClass.simpleName}"); false
+                val reason = e.message ?: e.javaClass.simpleName
+                AppState.log("send $type failed: $reason")
+                // Async main-thread failures toast via Conn.onFailure; this
+                // covers synchronous ones. Internal traffic stays log-only.
+                if (userLabel != null) toast("✗ $userLabel: send failed: $reason", long = true)
+                false
             }
             Pairing.Gate.QUEUE -> {
                 synchronized(conn.queue) {
@@ -615,9 +719,23 @@ class NetService : Service() {
                     conn.queue.addLast(json)
                 }
                 AppState.log("$type queued — will send once pairing with ${conn.name} completes")
+                toastGated(ActionResult(userLabel ?: type, false,
+                    "queued — will send once pairing with ${conn.name} completes"))
                 true
             }
-            Pairing.Gate.SUPPRESS -> false
+            Pairing.Gate.SUPPRESS -> {
+                // Ephemeral action while unpaired/rejected: previously a
+                // silent no-op (clipboard/mousepad looked dead).
+                if (conn.state == PairState.REJECTED)
+                    AppState.log("$type not sent — pairing was rejected")
+                else AppState.log("$type not sent — not paired with ${conn.name} yet")
+                // Stream/announce traffic stays log-only; user actions toast.
+                if (type !in STREAM_TYPES) toastGated(ActionResult(userLabel ?: type, false,
+                    if (conn.state == PairState.REJECTED)
+                        "pairing was rejected — not sent"
+                    else "not paired yet — not sent"))
+                false
+            }
         }
     }
 
@@ -760,26 +878,44 @@ class NetService : Service() {
         return msg("media", "title" to title, "artist" to artist,
             "playing" to playing, "volume" to volume)
     }
-    private fun mediaControl(action: String, value: Int) {
-        val am = getSystemService(AudioManager::class.java) ?: return
-        when (action) {
-            "play_pause" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            "next" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
-            "prev" -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-            "volume_up" -> am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
-            "volume_down" -> am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
-            "set_volume" -> {
-                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, (value.coerceIn(0, 100) * max / 100), 0)
+    private fun mediaControl(action: String, value: Int): Outcome {
+        val am = getSystemService(AudioManager::class.java)
+            ?: return Outcome.fail("audio service unavailable on phone")
+        val outcome = try {
+            when (action) {
+                "play_pause" -> if (dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                    Outcome.ok("play/pause sent to phone media") else
+                    Outcome.fail("could not dispatch play/pause on phone")
+                "next" -> if (dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT))
+                    Outcome.ok("next track sent to phone media") else
+                    Outcome.fail("could not dispatch next on phone")
+                "prev" -> if (dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+                    Outcome.ok("previous track sent to phone media") else
+                    Outcome.fail("could not dispatch previous on phone")
+                "volume_up" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_RAISE, 0); Outcome.ok("phone volume up") }
+                "volume_down" -> { am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                    AudioManager.ADJUST_LOWER, 0); Outcome.ok("phone volume down") }
+                "set_volume" -> {
+                    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC,
+                        (value.coerceIn(0, 100) * max / 100), 0)
+                    Outcome.ok("phone volume set to ${value.coerceIn(0, 100)}%")
+                }
+                else -> Outcome.fail("unknown media action '$action'")
             }
-            else -> AppState.log("unknown media action $action")
+        } catch (e: Exception) {
+            Outcome.fail("media $action failed: ${e.message ?: e.javaClass.simpleName}")
         }
-        mediaStatus()?.let { m -> conns.values.filter { it.paired }.forEach { sendTo(it, m) } }
+        if (outcome.ok) mediaStatus()?.let { m ->
+            conns.values.filter { it.paired }.forEach { sendTo(it, m) } }
+        return outcome
     }
-    private fun dispatchMediaKey(code: Int) {
-        val am = getSystemService(AudioManager::class.java) ?: return
+    private fun dispatchMediaKey(code: Int): Boolean {
+        val am = getSystemService(AudioManager::class.java) ?: return false
         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        return true
     }
 
     fun forwardNotification(sbn: android.service.notification.StatusBarNotification) {
@@ -805,32 +941,80 @@ class NetService : Service() {
         }
     }
 
-    private fun ring(ring: Boolean) {
-        if (!ring) { stopRinging(); return }
+    private fun ring(ring: Boolean): Outcome {
+        if (!ring) {
+            val was = stopRinging()
+            return Outcome.ok(if (was) "phone ringing stopped"
+                              else "phone was not ringing")
+        }
         stopRinging()
-        ringing = true
-        try {
+        val generation = synchronized(NetService::class.java) {
+            sharedRinging = true; ++ringGeneration
+        }
+        val outcome = try {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
-                if (Build.VERSION.SDK_INT >= 28) isLooping = true
-                play()
+                ?: return Outcome.fail("no alarm/ringtone sound set on phone")
+                    .also { synchronized(NetService::class.java) { sharedRinging = false } }
+            val rt = RingtoneManager.getRingtone(applicationContext, uri)
+                ?: return Outcome.fail("could not load ringtone on phone")
+                    .also { synchronized(NetService::class.java) { sharedRinging = false } }
+            synchronized(NetService::class.java) { sharedRingtone = rt }
+            if (Build.VERSION.SDK_INT >= 28) rt.isLooping = true
+            rt.play()
+            try {
+                getSystemService(android.os.Vibrator::class.java)?.vibrate(
+                    android.os.VibrationEffect.createWaveform(
+                        longArrayOf(0, 500, 300, 500), 0))
+            } catch (_: Exception) {}
+            AppState.log("phone ringing (ringtone playing=${rt.isPlaying})")
+            Outcome.ok("phone is ringing")
+        } catch (e: Exception) {
+            synchronized(NetService::class.java) { sharedRinging = false }
+            AppState.log("ring failed: ${e.message}")
+            Outcome.fail("ring failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+        if (outcome.ok) {
+            alertNotification("Find my phone",
+                "Your paired desktop is ringing this phone. Open GlassConnect to stop.")
+            // Auto-stop after 60s — generation check so an old timer can
+            // never cut a newer ring short.
+            thread(isDaemon = true) {
+                Thread.sleep(60_000)
+                if (ringGeneration == generation && sharedRinging) stopRinging()
             }
-            val vibrator = getSystemService(android.os.Vibrator::class.java)
-            vibrator?.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 500, 300, 500), 0))
-        } catch (e: Exception) { AppState.log("ring failed: ${e.message}") }
-        alertNotification("Find my phone", "Your paired desktop is ringing this phone. Open GlassConnect to stop.")
-        thread(isDaemon = true) { Thread.sleep(60_000); if (ringing) stopRinging() }
+        }
+        return outcome
     }
-    fun stopRinging() {
-        ringing = false
-        try { ringtone?.stop() } catch (_: Exception) {}
-        ringtone = null
+
+    /**
+     * Actually stop the ringtone + vibration, whichever service instance
+     * started it. Returns true if something was ringing. Also clears the
+     * "Find my phone" alert so the phone visibly settles.
+     */
+    fun stopRinging(): Boolean {
+        val (wasRinging, rt) = synchronized(NetService::class.java) {
+            val was = sharedRinging || sharedRingtone != null
+            val current = sharedRingtone
+            sharedRinging = false
+            sharedRingtone = null
+            ringGeneration++
+            was to current
+        }
+        try { rt?.stop() } catch (_: Exception) {}
         try { getSystemService(android.os.Vibrator::class.java)?.cancel() } catch (_: Exception) {}
+        try {
+            getSystemService(NotificationManager::class.java)?.cancel(
+                ("Find my phone" +
+                    "Your paired desktop is ringing this phone. Open GlassConnect to stop.")
+                    .hashCode())
+        } catch (_: Exception) {}
+        if (wasRinging) AppState.log("phone ringing stopped")
+        return wasRinging
     }
 
     // ------------------------------------------------------------ files
-    fun sendFile(peerId: String, uri: Uri) {
+    fun sendFile(peerId: String, uri: Uri, feedback: Boolean = false): Outcome {
         var name = "file"; var size = 0L; var mime = contentResolver.getType(uri) ?: "application/octet-stream"
         try {
             contentResolver.query(uri, null, null, null, null)?.use { c ->
@@ -844,10 +1028,18 @@ class NetService : Service() {
         } catch (_: Exception) {}
         val tid = UUID.randomUUID().toString()
         outgoingFiles[tid] = Outgoing(peerId, uri, name, size)
-        if (send(peerId, msg("file_offer", "transfer_id" to tid, "name" to name,
-                "size" to size, "mime" to mime))) {
-            AppState.log("offered file $name ($size bytes)")
-        } else outgoingFiles.remove(tid)
+        val offer = msg("file_offer", "transfer_id" to tid, "name" to name,
+            "size" to size, "mime" to mime)
+        val sent = if (feedback) sendWithFeedback(peerId, offer, "file $name")
+                   else send(peerId, offer)
+        return if (sent) {
+            AppState.log("offered file $name ($size bytes) — waiting for desktop to accept")
+            Outcome.ok("offered file $name — waiting for desktop to accept")
+        } else {
+            outgoingFiles.remove(tid)
+            if (feedback) toast("✗ file $name: offer not sent", long = true)
+            Outcome.fail("file offer for $name not sent")
+        }
     }
     private fun streamOutgoing(conn: Conn, out: Outgoing, tid: String) {
         pool.execute {
@@ -868,19 +1060,24 @@ class NetService : Service() {
                 val sha = digest.digest().joinToString("") { "%02x".format(it) }
                 sendTo(conn, msg("file_done", "transfer_id" to tid, "sha256" to sha))
                 AppState.log("sent ${out.name} ($total bytes)")
-            } catch (e: Exception) { AppState.log("file send failed: ${e.message}") }
+                toast("✓ file: sent ${out.name} ($total bytes)")
+            } catch (e: Exception) {
+                AppState.log("file send failed: ${e.message}")
+                toast("✗ file: send failed: ${e.message ?: e.javaClass.simpleName}",
+                    long = true)
+            }
         }
     }
-    private fun saveReceived(inc: Incoming, sha: String) {
+    private fun saveReceived(inc: Incoming, sha: String): Outcome {
         val data = java.io.ByteArrayOutputStream()
         for ((i, entry) in inc.chunks.entries.withIndex()) {
-            if (entry.key != i.toLong()) { AppState.log("file transfer missing chunk $i"); return }
+            if (entry.key != i.toLong())
+                return Outcome.fail("file transfer missing chunk $i — discarded")
             data.write(entry.value)
         }
         val bytes = data.toByteArray()
-        if (sha.isNotEmpty() && Crypto.sha256Hex(bytes) != sha.lowercase()) {
-            AppState.log("file transfer failed SHA-256 verification — discarded"); return
-        }
+        if (sha.isNotEmpty() && Crypto.sha256Hex(bytes) != sha.lowercase())
+            return Outcome.fail("file failed SHA-256 verification — discarded")
         val safeName = File(inc.name).name.ifEmpty { "received-file" }
         try {
             if (Build.VERSION.SDK_INT >= 29) {
@@ -901,7 +1098,13 @@ class NetService : Service() {
             }
             AppState.log("file saved to Downloads/GlassConnect/$safeName")
             alertNotification("File received", safeName)
-        } catch (e: Exception) { AppState.log("save file failed: ${e.message}") }
+            toast("✓ file: saved to Downloads/GlassConnect/$safeName")
+            return Outcome.ok("file saved to Downloads/GlassConnect/$safeName")
+        } catch (e: Exception) {
+            AppState.log("save file failed: ${e.message}")
+            toast("✗ file: save failed: ${e.message ?: e.javaClass.simpleName}", long = true)
+            return Outcome.fail("save file failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     /** Shared-folder browsing: only the folder the user picked (SAF tree). */
@@ -919,26 +1122,37 @@ class NetService : Service() {
         }
         return cur
     }
-    private fun serveFilesList(conn: Conn, path: String) {
+    private fun serveFilesList(conn: Conn, path: String): Outcome {
         val dir = resolveShared(path)
         val entries = JSONArray()
-        if (dir == null) {
-            AppState.log("files_list: no shared folder chosen in GlassConnect (sent empty list)")
-        } else {
-            dir.listFiles().sortedWith(compareByDescending<DocumentFile> { it.isDirectory }
-                .thenBy { it.name?.lowercase() }).forEach { f ->
-                entries.put(JSONObject().put("name", f.name ?: "")
-                    .put("is_dir", f.isDirectory).put("size", if (f.isFile) f.length() else 0))
+        val outcome = when {
+            sharedRoot() == null -> {
+                AppState.log("files_list: no shared folder chosen in GlassConnect (sent empty list)")
+                Outcome.fail("no shared folder chosen on phone — pick one in Setup")
+            }
+            dir == null -> Outcome.fail("path '$path' not in phone's shared folder")
+            !dir.isDirectory -> Outcome.fail("'$path' is not a folder on phone")
+            else -> {
+                dir.listFiles().sortedWith(compareByDescending<DocumentFile> { it.isDirectory }
+                    .thenBy { it.name?.lowercase() }).forEach { f ->
+                    entries.put(JSONObject().put("name", f.name ?: "")
+                        .put("is_dir", f.isDirectory).put("size", if (f.isFile) f.length() else 0))
+                }
+                Outcome.ok("listed ${entries.length()} item(s) from phone shared folder")
             }
         }
         sendTo(conn, msg("files_list", "path" to path, "entries" to entries))
+        return outcome
     }
 
     // ------------------------------------------------------------ screen
     fun startPhoneShare(resultCode: Int, data: Intent) {
         val peer = screenPeer ?: AppState.flow.value.selectedId
         val conn = peer?.let { conns[it] }
-        if (conn == null || !conn.paired) { AppState.log("pair/connect first, then share screen"); return }
+        if (conn == null || !conn.paired) {
+            AppState.log("pair/connect first, then share screen")
+            toast("✗ screen share: pair/connect first", long = true); return
+        }
         screenPeer = peer
         val quality = AppState.flow.value.pendingScreenQuality
         val share = ScreenShare(this) { seq, w, h, jpeg ->
@@ -949,8 +1163,10 @@ class NetService : Service() {
         if (share.start(resultCode, data, 1280, quality)) {
             updateNotification("Sharing this phone's screen to ${conn.name} — tap to stop")
             AppState.update { it.copy(pendingScreenPeer = null) }
+            toast("✓ screen share: sharing phone screen to ${conn.name}")
         } else {
             AppState.log("screen sharing did not start (consent declined?)")
+            toast("✗ screen share: did not start (consent declined?)", long = true)
         }
     }
     fun stopPhoneShare() {
@@ -958,15 +1174,18 @@ class NetService : Service() {
         AppState.update { it.copy(pendingScreenPeer = null) }
         updateNotification("Listening for your paired devices on Wi-Fi")
     }
-    fun viewDesktop(peerId: String, start: Boolean) {
-        if (start) {
-            if (send(peerId, msg("screen_start", "width" to 1280, "height" to 720, "quality" to 65))) {
-                AppState.update { it.copy(viewingDesktop = true,
-                    screenStatus = "Waiting for desktop screen frames…") }
-            }
+    fun viewDesktop(peerId: String, start: Boolean): Boolean {
+        return if (start) {
+            val ok = sendWithFeedback(peerId,
+                msg("screen_start", "width" to 1280, "height" to 720, "quality" to 65),
+                "view desktop screen")
+            if (ok) AppState.update { it.copy(viewingDesktop = true,
+                screenStatus = "Waiting for desktop screen frames…") }
+            ok
         } else {
-            send(peerId, msg("screen_stop"))
+            val ok = sendWithFeedback(peerId, msg("screen_stop"), "stop viewing")
             AppState.update { it.copy(viewingDesktop = false, screenBitmap = null, screenStatus = "") }
+            ok
         }
     }
 
@@ -1020,14 +1239,27 @@ class NetService : Service() {
                 refreshDevices()
                 disconnect(conn.peerId)
             }
+            "action_result" -> {
+                // Desktop ack for something we sent: toast + log, throttled
+                // for pointer-stream/repeat results. Never ack an ack.
+                val result = ActionResult.parse(json)
+                val decision = ackGate.decide(result, SystemClock.uptimeMillis())
+                if (decision.log) AppState.log(result.format())
+                if (decision.toast) toast(result.format(), long = !result.ok)
+            }
             "ping" -> {
-                AppState.log("ping: ${json.optString("msg")}")
+                AppState.log("ping from ${conn.name}: ${json.optString("msg")}")
                 sendTo(conn, msg("pong"))
+                ack(conn, "ping", true, "pong from phone")
                 alertNotification("GlassConnect ping", json.optString("msg"))
+                toast("Ping from ${conn.name}: ${json.optString("msg")}")
                 try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 60)
                     .startTone(ToneGenerator.TONE_PROP_BEEP, 200) } catch (_: Exception) {}
             }
-            "pong" -> AppState.log("pong received from ${conn.name}")
+            "pong" -> {
+                AppState.log("✓ pong received from ${conn.name}")
+                toast("✓ pong from ${conn.name}")
+            }
             "battery" -> {
                 val d = discovered[conn.peerId]
                 if (d != null) discovered[conn.peerId] = d.copy(
@@ -1046,57 +1278,120 @@ class NetService : Service() {
                 alertNotification("${notif.app}: ${notif.title}", notif.text)
             }
             "notification_action" -> {
-                if (!on("notifications")) return
-                val ok = GlassNotificationListener.instance?.runAction(
-                    json.optString("id"), json.optInt("action_index"), json.optString("text")) ?: false
-                AppState.log(if (ok) "notification action run" else
-                    "notification action could not run (listener off, expired, or reply text missing)")
+                if (!featureOn(conn, "notification_action", "notifications")) return
+                val listener = GlassNotificationListener.instance
+                val outcome = when {
+                    listener == null -> Outcome.fail(
+                        "notification sync listener is off on phone — enable it in Setup")
+                    listener.runAction(json.optString("id"),
+                        json.optInt("action_index"), json.optString("text")) ->
+                        Outcome.ok("notification action run on phone")
+                    else -> Outcome.fail(
+                        "notification action could not run (expired, or reply text missing)")
+                }
+                AppState.log(outcome.message)
+                if (!outcome.ok) toast("✗ notification_action: ${outcome.message}", long = true)
+                ack(conn, "notification_action", outcome)
             }
             "notification_dismiss" -> {
-                if (!on("notifications")) return
-                GlassNotificationListener.instance?.dismiss(json.optString("id"))
+                if (!featureOn(conn, "notification_dismiss", "notifications")) return
+                val listener = GlassNotificationListener.instance
+                listener?.dismiss(json.optString("id"))
                 AppState.update { it.copy(notifications =
                     it.notifications.filter { n -> n.id != json.optString("id") }) }
+                ack(conn, "notification_dismiss",
+                    if (listener != null) Outcome.ok("notification dismissed on phone")
+                    else Outcome.fail("notification sync listener is off on phone — enable it in Setup"))
             }
             "clipboard" -> {
-                if (!on("clipboard")) return
-                if (setClipboard(json.optString("text"))) AppState.log("clipboard received from ${conn.name}")
+                if (!featureOn(conn, "clipboard", "clipboard")) return
+                val text = json.optString("text")
+                val outcome = when {
+                    text.isEmpty() -> Outcome.fail("empty clipboard text received")
+                    setClipboard(text) -> Outcome.ok("clipboard set on phone")
+                    else -> Outcome.fail("could not set phone clipboard")
+                }
+                if (outcome.ok) {
+                    AppState.log("clipboard received from ${conn.name}")
+                    toast("✓ clipboard: received from ${conn.name}")
+                } else toast("✗ clipboard: ${outcome.message}", long = true)
+                ack(conn, "clipboard", outcome)
             }
             "share_text" -> {
-                if (!on("share")) return
-                setClipboard(json.optString("text"))
-                alertNotification("Shared text (copied)", json.optString("text"))
-                AppState.log("shared text: ${json.optString("text")}")
+                if (!featureOn(conn, "share_text", "share")) return
+                val text = json.optString("text")
+                val outcome = when {
+                    text.isEmpty() -> Outcome.fail("empty shared text received")
+                    setClipboard(text) -> Outcome.ok("shared text copied on phone")
+                    else -> Outcome.fail("could not copy shared text on phone")
+                }
+                if (outcome.ok) {
+                    alertNotification("Shared text (copied)", text)
+                    AppState.log("shared text: $text")
+                    toast("✓ share_text: copied on phone")
+                } else toast("✗ share_text: ${outcome.message}", long = true)
+                ack(conn, "share_text", outcome)
             }
             "share_url" -> {
-                if (!on("share")) return
+                if (!featureOn(conn, "share_url", "share")) return
                 val url = json.optString("url")
-                if (url.startsWith("http://") || url.startsWith("https://")) {
-                    try {
+                val outcome = when {
+                    !(url.startsWith("http://") || url.startsWith("https://")) ->
+                        Outcome.fail("shared URL rejected (not http/https)")
+                    else -> try {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (e: Exception) { AppState.log("open URL failed: ${e.message}") }
-                } else AppState.log("shared URL rejected (not http/https): $url")
+                        Outcome.ok("opened URL on phone")
+                    } catch (e: Exception) {
+                        Outcome.fail("open URL failed: ${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+                AppState.log("share_url: ${outcome.message}")
+                toast("${if (outcome.ok) "✓" else "✗"} share_url: ${outcome.message}",
+                    long = !outcome.ok)
+                ack(conn, "share_url", outcome)
             }
             "file_offer" -> {
                 val tid = json.optString("transfer_id")
-                if (!on("files")) { sendTo(conn, msg("file_reject", "transfer_id" to tid)); return }
+                if (!on("files")) {
+                    sendTo(conn, msg("file_reject", "transfer_id" to tid))
+                    ack(conn, "file_offer", Outcome.featureOff("File transfer & browsing"))
+                    toastGated(ActionResult("file_offer", false,
+                        "file transfer is off on this phone — turn it on in Setup"))
+                    return
+                }
                 incomingFiles[tid] = Incoming(json.optString("name"), json.optLong("size"),
                     json.optString("mime", "application/octet-stream"))
                 AppState.log("receiving file ${json.optString("name")} (${json.optLong("size")} bytes)")
+                toast("Receiving file ${json.optString("name")} from ${conn.name}…")
                 sendTo(conn, msg("file_accept", "transfer_id" to tid))
+                ack(conn, "file_offer", true,
+                    "receiving file ${json.optString("name")} on phone")
             }
             "file_accept" -> {
                 val tid = json.optString("transfer_id")
-                outgoingFiles.remove(tid)?.let { streamOutgoing(conn, it, tid) }
+                val out = outgoingFiles.remove(tid)
+                if (out != null) {
+                    AppState.log("${conn.name} accepted file ${out.name} — sending")
+                    toast("✓ file: ${conn.name} accepted ${out.name} — sending…")
+                    streamOutgoing(conn, out, tid)
+                } else {
+                    AppState.log("file_accept for unknown transfer from ${conn.name}")
+                    toast("✗ file: desktop accepted an unknown transfer", long = true)
+                }
             }
             "file_reject" -> {
-                outgoingFiles.remove(json.optString("transfer_id"))
-                AppState.log("${conn.name} rejected file offer")
+                val out = outgoingFiles.remove(json.optString("transfer_id"))
+                AppState.log("${conn.name} rejected file offer${out?.let { " (${it.name})" } ?: ""}")
+                toast("✗ file: ${conn.name} rejected ${out?.name ?: "the file offer"}",
+                    long = true)
             }
             "file_chunk" -> {
                 val tid = json.optString("transfer_id")
-                val inc = incomingFiles[tid] ?: return
+                val inc = incomingFiles[tid] ?: run {
+                    ack(conn, "file_chunk", false, "chunk for unknown file transfer on phone")
+                    return
+                }
                 try {
                     val data = Crypto.unb64(json.optString("data_b64"))
                     val seq = json.optLong("seq")
@@ -1105,16 +1400,30 @@ class NetService : Service() {
                     if (inc.received == inc.size || inc.received % (1024 * 1024) < 256 * 1024) {
                         sendTo(conn, msg("file_progress", "transfer_id" to tid, "received" to inc.received))
                     }
-                } catch (e: Exception) { AppState.log("file chunk error: ${e.message}") }
+                } catch (e: Exception) {
+                    AppState.log("file chunk error: ${e.message}")
+                    ack(conn, "file_chunk", false,
+                        "file chunk error: ${e.message ?: e.javaClass.simpleName}")
+                }
             }
             "file_done" -> {
-                val inc = incomingFiles.remove(json.optString("transfer_id")) ?: return
-                saveReceived(inc, json.optString("sha256"))
+                val inc = incomingFiles.remove(json.optString("transfer_id"))
+                if (inc == null) {
+                    ack(conn, "file_done", false, "unknown file transfer on phone")
+                    return
+                }
+                ack(conn, "file_done", saveReceived(inc, json.optString("sha256")))
             }
             "file_progress" -> AppState.log("${conn.name} received ${json.optLong("received")} bytes")
             "sms_list_request" -> {
-                if (!on("sms")) { sendTo(conn, msg("sms_list", "threads" to JSONArray())); return }
-                sendTo(conn, msg("sms_list", "threads" to smsThreads()))
+                if (!on("sms")) {
+                    sendTo(conn, msg("sms_list", "threads" to JSONArray()))
+                    ack(conn, "sms_list_request", Outcome.featureOff("SMS view/send"))
+                    return
+                }
+                val (threads, outcome) = smsThreads()
+                sendTo(conn, msg("sms_list", "threads" to threads))
+                ack(conn, "sms_list_request", outcome)
             }
             "sms_list" -> {
                 val list = mutableListOf<SmsUi>()
@@ -1128,8 +1437,11 @@ class NetService : Service() {
                 AppState.log("received ${list.size} SMS threads")
             }
             "sms_send" -> {
-                if (!on("sms")) return
-                sendSms(json.optString("address"), json.optString("body"))
+                if (!featureOn(conn, "sms_send", "sms")) return
+                val outcome = sendSms(json.optString("address"), json.optString("body"))
+                toast("${if (outcome.ok) "✓" else "✗"} sms_send: ${outcome.message}",
+                    long = !outcome.ok)
+                ack(conn, "sms_send", outcome)
             }
             "sms_received" -> {
                 if (!on("sms")) return
@@ -1147,25 +1459,46 @@ class NetService : Service() {
                 "(${if (json.optBoolean("playing")) "playing" else "paused"}" +
                 (if (json.optInt("volume", -1) >= 0) ", volume ${json.optInt("volume")}" else "") + ")") }
             "media_control" -> {
-                if (!on("media")) return
-                mediaControl(json.optString("action"), json.optInt("value"))
+                val action = json.optString("action")
+                if (!featureOn(conn, "media_control", "media")) return
+                val outcome = mediaControl(action, json.optInt("value"))
+                AppState.log("media_control $action: ${outcome.message}")
+                if (!outcome.ok) toast("✗ media_control: ${outcome.message}", long = true)
+                ack(conn, "media_control", outcome)
             }
             "remote_input" -> {
-                if (!on("remote_input")) return
-                applyRemoteInput(json)
+                val kind = json.optString("kind")
+                // mouse_move acks are stream-gated inside ack().
+                if (!featureOn(conn, "remote_input:$kind", "remote_input")) return
+                val outcome = applyRemoteInput(json)
+                if (!outcome.ok) toastGated(
+                    ActionResult("remote_input:$kind", false, outcome.message))
+                ack(conn, "remote_input:$kind", outcome)
             }
             "presentation" -> {
-                if (!on("presentation")) return
-                applyPresentation(json.optString("action"))
+                if (!featureOn(conn, "presentation", "presentation")) return
+                val outcome = applyPresentation(json.optString("action"))
+                AppState.log("presentation ${json.optString("action")}: ${outcome.message}")
+                if (!outcome.ok) toast("✗ presentation: ${outcome.message}", long = true)
+                ack(conn, "presentation", outcome)
             }
             "find_phone" -> {
-                if (!on("find")) return
-                ring(json.optBoolean("ring", true))
-                AppState.log("find-my-phone ${if (json.optBoolean("ring", true)) "ring" else "stop"} from ${conn.name}")
+                if (!featureOn(conn, "find_phone", "find")) return
+                val wantRing = json.optBoolean("ring", true)
+                val outcome = ring(wantRing)
+                AppState.log("find-my-phone ${if (wantRing) "ring" else "stop"} " +
+                    "from ${conn.name}: ${outcome.message}")
+                toast("${if (outcome.ok) "✓" else "✗"} find_phone: ${outcome.message}" +
+                    if (wantRing && outcome.ok) " — tap Stop phone ringing to stop" else "",
+                    long = !outcome.ok)
+                ack(conn, "find_phone", outcome)
             }
             "run_command" -> {
-                if (!on("run_commands")) { AppState.log("run_command blocked (feature off)"); return }
-                runAllowlisted(json.optString("name"))
+                if (!featureOn(conn, "run_command", "run_commands")) return
+                val outcome = runAllowlisted(json.optString("name"))
+                toast("${if (outcome.ok) "✓" else "✗"} run_command: ${outcome.message}",
+                    long = !outcome.ok)
+                ack(conn, "run_command", outcome)
             }
             "command_list" -> {
                 val names = mutableListOf<String>()
@@ -1174,10 +1507,19 @@ class NetService : Service() {
                 refreshDevices()
             }
             "lock" -> {
-                if (!on("lock_remote")) return
+                if (!featureOn(conn, "lock", "lock_remote")) return
                 val svc = GlassAccessibilityService.instance
-                if (svc != null) { svc.lock(); AppState.log("phone locked by ${conn.name}") }
-                else AppState.log("lock requested but remote-control accessibility is off — enable it in Permissions")
+                val outcome = when {
+                    svc == null -> Outcome.fail(
+                        "remote-control accessibility is off on phone — enable it in Setup")
+                    svc.lock() -> Outcome.ok("phone locked")
+                    else -> Outcome.fail("phone refused the lock action")
+                }
+                AppState.log("lock from ${conn.name}: ${outcome.message}")
+                // Success locks the screen (toast would be invisible);
+                // failure must be visible on the phone too.
+                if (!outcome.ok) toast("✗ lock: ${outcome.message}", long = true)
+                ack(conn, "lock", outcome)
             }
             "connectivity" -> {
                 discovered[conn.peerId]?.let {
@@ -1186,8 +1528,15 @@ class NetService : Service() {
                 refreshDevices()
             }
             "files_list_request" -> {
-                if (!on("files")) return
-                serveFilesList(conn, json.optString("path"))
+                if (!on("files")) {
+                    sendTo(conn, msg("files_list", "path" to json.optString("path"),
+                        "entries" to JSONArray()))
+                    ack(conn, "files_list_request",
+                        Outcome.featureOff("File transfer & browsing"))
+                    return
+                }
+                ack(conn, "files_list_request",
+                    serveFilesList(conn, json.optString("path")))
             }
             "files_list" -> {
                 val entries = mutableListOf<FileEntryUi>()
@@ -1200,17 +1549,22 @@ class NetService : Service() {
                 AppState.update { it.copy(remotePath = json.optString("path"), remoteEntries = entries) }
             }
             "files_download" -> {
-                if (!on("files")) return
+                if (!featureOn(conn, "files_download", "files")) return
                 val file = resolveShared(json.optString("path"))
                 if (file == null || !file.isFile) {
-                    AppState.log("files_download rejected: not in your shared folder"); return
+                    val outcome = Outcome.fail(
+                        if (sharedRoot() == null)
+                            "no shared folder chosen on phone — pick one in Setup"
+                        else "file not in phone's shared folder")
+                    AppState.log("files_download rejected: ${outcome.message}")
+                    toast("✗ files_download: ${outcome.message}", long = true)
+                    ack(conn, "files_download", outcome)
+                    return
                 }
-                sendFile(conn.peerId, file.uri)
+                ack(conn, "files_download", sendFile(conn.peerId, file.uri))
             }
             "screen_start" -> {
-                if (!on("screen_view")) {
-                    AppState.log("screen_start rejected (screen viewing off in Settings)"); return
-                }
+                if (!featureOn(conn, "screen_start", "screen_view")) return
                 screenPeer = conn.peerId
                 AppState.update { it.copy(pendingScreenPeer = conn.peerId,
                     pendingScreenQuality = json.optInt("quality", 70),
@@ -1218,11 +1572,17 @@ class NetService : Service() {
                 alertNotification("Screen view request",
                     "${conn.name} wants to view/control this phone. Open GlassConnect to approve or ignore.")
                 AppState.log("${conn.name} requested phone screen — waiting for your approval")
+                toast("${conn.name} wants to view this phone's screen — approve in GlassConnect",
+                    long = true)
+                ack(conn, "screen_start", true,
+                    "waiting for approval on phone to share its screen")
             }
             "screen_stop" -> {
                 stopPhoneShare()
                 AppState.update { it.copy(viewingDesktop = false, screenBitmap = null, screenStatus = "") }
                 AppState.log("screen stopped by ${conn.name}")
+                toast("✓ screen_stop: screen sharing stopped")
+                ack(conn, "screen_stop", true, "screen sharing stopped on phone")
             }
             "screen_frame" -> {
                 if (!on("screen_share")) return
@@ -1235,25 +1595,38 @@ class NetService : Service() {
                 } catch (e: Exception) { AppState.log("bad screen frame: ${e.message}") }
             }
             "screen_input" -> {
-                if (!on("screen_view")) return
-                applyScreenInput(json)
+                val kind = json.optString("kind")
+                if (!featureOn(conn, "screen_input:$kind", "screen_view")) return
+                val outcome = applyScreenInput(json)
+                if (!outcome.ok) toastGated(
+                    ActionResult("screen_input:$kind", false, outcome.message))
+                ack(conn, "screen_input:$kind", outcome)
             }
-            "settings_sync" -> AppState.log("peer settings_sync received (not auto-applied)")
+            "settings_sync" -> {
+                AppState.log("peer settings_sync received (not auto-applied)")
+                ack(conn, "settings_sync", false,
+                    "settings sync is not auto-applied on phone")
+            }
             "capabilities" -> {
                 val features = mutableListOf<String>()
                 json.optJSONArray("features")?.let { a -> for (i in 0 until a.length()) features.add(a.optString(i)) }
                 discovered[conn.peerId]?.let { discovered[conn.peerId] = it.copy(capabilities = features) }
                 refreshDevices()
             }
-            else -> AppState.log("unknown message type $type from ${conn.name}")
+            else -> {
+                AppState.log("unknown message type $type from ${conn.name}")
+                ack(conn, type.ifBlank { "unknown" }, false,
+                    "unknown message type '$type' on phone")
+            }
         }
     }
 
-    private fun smsThreads(): JSONArray {
+    private fun smsThreads(): Pair<JSONArray, Outcome> {
         val out = JSONArray()
         if (!hasPerm(android.Manifest.permission.READ_SMS)) {
-            AppState.log("SMS list requested but READ_SMS not granted — grant it in Permissions")
-            return out
+            AppState.log("SMS list requested but READ_SMS not granted — grant it in Setup")
+            return out to Outcome.fail(
+                "READ_SMS not granted on phone — grant it in Setup")
         }
         try {
             contentResolver.query(Telephony.Sms.Inbox.CONTENT_URI,
@@ -1271,15 +1644,23 @@ class NetService : Service() {
                     count++
                 }
             }
-        } catch (e: Exception) { AppState.log("SMS read failed: ${e.message}") }
-        return out
-    }
-    fun sendSms(address: String, body: String) {
-        if (address.isBlank() || body.isBlank()) { AppState.log("SMS needs address + message"); return }
-        if (!hasPerm(android.Manifest.permission.SEND_SMS)) {
-            AppState.log("SMS send blocked — SEND_SMS not granted (Permissions screen)"); return
+            return out to Outcome.ok("sent ${out.length()} SMS thread(s) from phone")
+        } catch (e: Exception) {
+            AppState.log("SMS read failed: ${e.message}")
+            return out to Outcome.fail(
+                "SMS read failed: ${e.message ?: e.javaClass.simpleName}")
         }
-        try {
+    }
+    fun sendSms(address: String, body: String): Outcome {
+        if (address.isBlank() || body.isBlank()) {
+            AppState.log("SMS needs address + message")
+            return Outcome.fail("SMS needs an address and a message")
+        }
+        if (!hasPerm(android.Manifest.permission.SEND_SMS)) {
+            AppState.log("SMS send blocked — SEND_SMS not granted (Setup screen)")
+            return Outcome.fail("SEND_SMS not granted on phone — grant it in Setup")
+        }
+        return try {
             @Suppress("DEPRECATION")
             val sms = if (Build.VERSION.SDK_INT >= 31) getSystemService(SmsManager::class.java)
                       else SmsManager.getDefault()
@@ -1287,7 +1668,11 @@ class NetService : Service() {
             if (parts.size > 1) sms.sendMultipartTextMessage(address, null, parts, null, null)
             else sms.sendTextMessage(address, null, body, null, null)
             AppState.log("SMS sent to $address")
-        } catch (e: Exception) { AppState.log("SMS send failed: ${e.message}") }
+            Outcome.ok("SMS sent from phone to $address")
+        } catch (e: Exception) {
+            AppState.log("SMS send failed: ${e.message}")
+            Outcome.fail("SMS send failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     private fun displaySize(): Pair<Float, Float> {
@@ -1297,33 +1682,47 @@ class NetService : Service() {
         return metrics.widthPixels.toFloat().coerceAtLeast(1f) to
             metrics.heightPixels.toFloat().coerceAtLeast(1f)
     }
-    private fun applyScreenInput(json: JSONObject) {
-        val svc = GlassAccessibilityService.instance
-        if (svc == null) {
-            AppState.log("screen input ignored — remote-control accessibility is off"); return
+    private val accessibilityOff = Outcome.fail(
+        "remote-control accessibility is off on phone — enable it in Setup")
+
+    private fun applyScreenInput(json: JSONObject): Outcome {
+        val svc = GlassAccessibilityService.instance ?: run {
+            AppState.log("screen input ignored — remote-control accessibility is off")
+            return accessibilityOff
         }
         val (w, h) = displaySize()
         fun px(v: Double, max: Float) = if (v <= 1.0) (v * max).toFloat() else v.toFloat()
-        when (json.optString("kind")) {
+        val kind = json.optString("kind")
+        val done = when (kind) {
             "tap" -> svc.tap(px(json.optDouble("x"), w), px(json.optDouble("y"), h))
             "swipe" -> svc.swipe(px(json.optDouble("x"), w), px(json.optDouble("y"), h),
                 px(json.optDouble("x2"), w), px(json.optDouble("y2"), h))
             "back" -> svc.global(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             "home" -> svc.global(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
             "recents" -> svc.global(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
-            "text" -> if (!svc.typeText(json.optString("text")))
-                AppState.log("type failed — tap a text field on the phone first")
+            "text" -> svc.typeText(json.optString("text"))
             "key" -> svc.key(json.optString("key"))
-            else -> AppState.log("unknown screen_input ${json.optString("kind")}")
+            else -> return Outcome.fail("unknown screen_input kind '$kind'")
+        }
+        return when {
+            done -> Outcome.ok("screen $kind done on phone")
+            kind == "text" || kind == "key" -> Outcome.fail(
+                "type failed — tap a text field on the phone first")
+            else -> Outcome.fail("phone refused screen $kind")
         }
     }
-    private fun applyRemoteInput(json: JSONObject) {
+    private fun applyRemoteInput(json: JSONObject): Outcome {
+        val kind = json.optString("kind")
+        // Even mouse_move fails without accessibility: the virtual pointer
+        // is invisible and the following click would silently do nothing,
+        // so ack the real reason (throttled for move streams in ack()).
         val svc = GlassAccessibilityService.instance
         if (svc == null) {
-            AppState.log("remote input ignored — remote-control accessibility is off"); return
+            AppState.log("remote input ignored — remote-control accessibility is off")
+            return accessibilityOff
         }
         val (w, h) = displaySize()
-        when (json.optString("kind")) {
+        return when (kind) {
             "mouse_move" -> {
                 pointerX = (pointerX + (json.optDouble("dx") / w).toFloat()).coerceIn(0f, 1f)
                 pointerY = (pointerY + (json.optDouble("dy") / h).toFloat()).coerceIn(0f, 1f)
@@ -1331,63 +1730,111 @@ class NetService : Service() {
                     pointerX = json.optDouble("x").toFloat().coerceIn(0f, 1f)
                     pointerY = json.optDouble("y").toFloat().coerceIn(0f, 1f)
                 }
+                Outcome.ok("pointer moved on phone")
             }
-            "mouse_click" -> svc.tap(pointerX * w, pointerY * h)
+            "mouse_click" -> if (svc!!.tap(pointerX * w, pointerY * h))
+                Outcome.ok("clicked on phone") else Outcome.fail("phone refused the click")
             "scroll" -> {
                 val dy = json.optDouble("dy").toFloat()
-                svc.swipe(w / 2, h / 2, w / 2, (h / 2 - dy * 4).coerceIn(0f, h))
+                if (svc!!.swipe(w / 2, h / 2, w / 2, (h / 2 - dy * 4).coerceIn(0f, h)))
+                    Outcome.ok("scrolled on phone") else Outcome.fail("phone refused scroll")
             }
-            "text" -> if (!svc.typeText(json.optString("text")))
-                AppState.log("type failed — tap a text field on the phone first")
-            "key" -> svc.key(json.optString("key"))
-            else -> AppState.log("unknown remote_input ${json.optString("kind")}")
+            "text" -> if (svc!!.typeText(json.optString("text")))
+                Outcome.ok("typed on phone")
+                else Outcome.fail("type failed — tap a text field on the phone first")
+            "key" -> if (svc!!.key(json.optString("key")))
+                Outcome.ok("key '${json.optString("key")}' done on phone")
+                else Outcome.fail("key '${json.optString("key")}' failed — tap a text field on the phone first")
+            else -> Outcome.fail("unknown remote_input kind '$kind'")
         }
     }
-    private fun applyPresentation(action: String) {
+    private fun applyPresentation(action: String): Outcome {
         val svc = GlassAccessibilityService.instance
-        when (action) {
-            "next", "start" -> svc?.key(" ") ?: dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
-            "prev" -> svc?.global(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                ?: dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
-            "blank" -> svc?.lock()
-            "stop" -> svc?.global(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-            else -> AppState.log("unknown presentation action $action")
+        return when (action) {
+            "next", "start" -> {
+                val done = svc?.key(" ") ?: dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                if (done) Outcome.ok("presentation next on phone")
+                else Outcome.fail("presentation next failed on phone")
+            }
+            "prev" -> {
+                val done = svc?.global(
+                    android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                    ?: dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                if (done) Outcome.ok("presentation prev on phone")
+                else Outcome.fail("presentation prev failed on phone")
+            }
+            "blank" -> when {
+                svc == null -> accessibilityOff
+                svc.lock() -> Outcome.ok("phone screen blanked (locked)")
+                else -> Outcome.fail("phone refused to blank/lock")
+            }
+            "stop" -> when {
+                svc == null -> accessibilityOff
+                svc.global(android.accessibilityservice.AccessibilityService
+                    .GLOBAL_ACTION_BACK) -> Outcome.ok("presentation stopped on phone")
+                else -> Outcome.fail("presentation stop failed on phone")
+            }
+            else -> Outcome.fail("unknown presentation action '$action'")
         }
     }
     /** Allowlist actions are built-ins chosen by the user — never shell. */
-    private fun runAllowlisted(name: String) {
+    private fun runAllowlisted(name: String): Outcome {
         val cmd = store.commands().firstOrNull { it.name == name }
-        if (cmd == null) { AppState.log("run_command '$name' rejected — not in your allowlist"); return }
+            ?: return Outcome.fail("'$name' is not in the phone's allowlist")
+                .also { AppState.log("run_command '$name' rejected — not in your allowlist") }
         AppState.log("running allowlisted action '$name' (${cmd.action})")
-        when (cmd.action) {
+        val outcome = when (cmd.action) {
             "ring" -> ring(true)
-            "stop_ring" -> stopRinging()
-            "lock" -> GlassAccessibilityService.instance?.lock()
-                ?: AppState.log("lock needs remote-control accessibility on")
+            "stop_ring" -> Outcome.ok(
+                if (stopRinging()) "phone ringing stopped" else "phone was not ringing")
+            "lock" -> {
+                val svc = GlassAccessibilityService.instance
+                when {
+                    svc == null -> accessibilityOff
+                    svc.lock() -> Outcome.ok("phone locked")
+                    else -> Outcome.fail("phone refused the lock action")
+                }
+            }
             "flashlight_on", "flashlight_off" -> setFlashlight(cmd.action == "flashlight_on")
             "media_play_pause" -> mediaControl("play_pause", 0)
             "volume_up" -> mediaControl("volume_up", 0)
             "volume_down" -> mediaControl("volume_down", 0)
-            "open_glassconnect" -> startActivity(Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "open_glassconnect" -> try {
+                startActivity(Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                Outcome.ok("GlassConnect opened on phone")
+            } catch (e: Exception) {
+                Outcome.fail("open GlassConnect failed: ${e.message ?: e.javaClass.simpleName}")
+            }
             else -> {
                 if (cmd.action.startsWith("launch:")) {
                     val pkg = cmd.action.removePrefix("launch:")
                     val launch = packageManager.getLaunchIntentForPackage(pkg)
-                    if (launch != null) startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    else AppState.log("app $pkg not installed")
-                } else AppState.log("unknown allowlist action ${cmd.action}")
+                    if (launch != null) try {
+                        startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        Outcome.ok("opened $pkg on phone")
+                    } catch (e: Exception) {
+                        Outcome.fail("open $pkg failed: ${e.message ?: e.javaClass.simpleName}")
+                    } else Outcome.fail("app $pkg not installed on phone")
+                } else Outcome.fail("unknown allowlist action '${cmd.action}'")
             }
         }
+        return if (outcome.ok) Outcome.ok("ran '$name' on phone: ${outcome.message}")
+               else Outcome.fail("'$name' failed: ${outcome.message}")
     }
-    private fun setFlashlight(on: Boolean) {
-        try {
+    private fun setFlashlight(on: Boolean): Outcome {
+        return try {
             val cm = getSystemService(android.hardware.camera2.CameraManager::class.java)
-            val id = cm?.cameraIdList?.firstOrNull { camId ->
+                ?: return Outcome.fail("camera service unavailable on phone")
+            val id = cm.cameraIdList.firstOrNull { camId ->
                 cm.getCameraCharacteristics(camId)
                     .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: run { AppState.log("no flashlight found"); return }
+            } ?: return Outcome.fail("no flashlight found on phone")
             cm.setTorchMode(id, on)
-        } catch (e: Exception) { AppState.log("flashlight failed: ${e.message}") }
+            Outcome.ok("flashlight ${if (on) "on" else "off"}")
+        } catch (e: Exception) {
+            AppState.log("flashlight failed: ${e.message}")
+            Outcome.fail("flashlight failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 }
