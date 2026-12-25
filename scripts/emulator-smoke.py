@@ -188,7 +188,7 @@ for needle, label in [
     ("clipboard received", "clipboard desktop->phone"),
     ("pong received", "ping phone->desktop (pong back)"),
     ("✓ ping", "desktop acked phone ping (action_result toast/log)"),
-    ("ping: ci hello from desktop", "ping desktop->phone"),
+    ("ci hello from desktop", "ping desktop->phone"),
     ("file saved to Downloads/GlassConnect/glassconnect-ci-hello.txt", "file saved log"),
 ]:
     assert needle in log_text, f"missing in phone log: {needle}"

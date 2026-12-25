@@ -2062,7 +2062,7 @@ impl App {
         self.ci_probed.insert(peer.to_string());
         // Phone may not have processed pair_accept yet and drops feature
         // messages pre-pair; repeat the probe a few times (CI only).
-        self.ci_probe_due = Some((peer.to_string(), Instant::now() + Duration::from_secs(4), 3));
+        self.ci_probe_due = Some((peer.to_string(), Instant::now() + Duration::from_secs(4), 1));
         self.log("CI probe: sending ping/clipboard/file to paired peer");
         self.send_to(peer, &Message::Ping { msg: "ci hello from desktop".into() });
         self.send_to(peer, &Message::Clipboard { text: "ci-clipboard-from-desktop".into() });
