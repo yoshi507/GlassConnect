@@ -32,7 +32,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: yoshi507
-Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2, libssl3, ydotool (>= 1.0.0), wtype, wl-clipboard, playerctl, xdg-utils
+Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2 | libasound2t64, libssl3, ydotool (>= 1.0.0), wtype, wl-clipboard, playerctl, xdg-utils
 Recommends: xclip, wireplumber | pulseaudio-utils, libglib2.0-bin
 Description: GlassConnect desktop - phone/desktop bridge with screen both ways
  Your own KDE Connect plus screen view/control both ways. LAN only,
