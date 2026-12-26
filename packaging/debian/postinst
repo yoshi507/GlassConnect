@@ -1,0 +1,42 @@
+#!/bin/sh
+# GlassConnect postinst: set up ydotool input injection so public users
+# don't have to. Everything here is best-effort and must never fail the
+# install: the app itself reports any remaining setup problem in its
+# first-run tool check.
+set -e
+
+case "$1" in
+  configure)
+    # /dev/uinput access for the ydotool daemon + socket users.
+    if ! getent group input >/dev/null 2>&1; then
+      groupadd --system input 2>/dev/null || true
+    fi
+    # Add the user who ran apt/sudo to the input group so they can use
+    # the ydotoold socket (0660 root:input). Takes effect on next login.
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] \
+       && id "$SUDO_USER" >/dev/null 2>&1; then
+      if ! id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx input; then
+        usermod -aG input "$SUDO_USER" 2>/dev/null || true
+        echo "GlassConnect: added $SUDO_USER to the 'input' group (log out and back in for mousepad/keyboard control)."
+      fi
+    fi
+    modprobe uinput 2>/dev/null || true
+    if command -v udevadm >/dev/null 2>&1; then
+      udevadm control --reload-rules 2>/dev/null || true
+      udevadm trigger --name-match=uinput 2>/dev/null || true
+    fi
+    # Enable a ydotool daemon: prefer the distro's own unit if the
+    # ydotool package ships one, otherwise ours (only if ydotoold exists).
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl daemon-reload 2>/dev/null || true
+      if systemctl list-unit-files ydotool.service >/dev/null 2>&1 \
+         && systemctl cat ydotool.service >/dev/null 2>&1; then
+        systemctl enable --now ydotool.service 2>/dev/null || true
+      elif command -v ydotoold >/dev/null 2>&1; then
+        systemctl enable --now glassconnect-ydotoold.service 2>/dev/null || true
+      fi
+    fi
+    ;;
+esac
+
+exit 0

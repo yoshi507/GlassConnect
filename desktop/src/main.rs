@@ -72,6 +72,7 @@ struct Config {
     commands: Vec<CommandCfg>,
     shared_folder: String,
     download_dir: String,
+    setup_dismissed: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -85,6 +86,7 @@ impl Default for Config {
             commands: Vec::new(),
             shared_folder: String::new(),
             download_dir: String::new(),
+            setup_dismissed: false,
         }
     }
 }
@@ -588,9 +590,48 @@ fn which(prog: &str) -> bool {
 fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
-const INPUT_SETUP_HINT: &str = "setup: sudo apt install ydotool wtype wl-clipboard playerctl; \
-    sudo systemctl enable --now ydotool (or run ydotoold and add your user to the input group: \
-    sudo usermod -aG input $USER, then log out and back in)";
+/// The .deb declares these as dependencies and its postinst enables the
+/// ydotool daemon + input group, so deb users never see this. It is the
+/// fallback for tarball installs.
+const LINUX_TOOLS_APT_CMD: &str =
+    "sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils";
+const INPUT_SETUP_HINT: &str = "setup (tarball installs only; the .deb does this for you): \
+    sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils; \
+    sudo systemctl enable --now ydotool (or glassconnect-ydotoold; add your user to the \
+    input group: sudo usermod -aG input $USER, then log out and back in)";
+
+/// Helper tools the Linux desktop shells out to: (program, what it powers,
+/// Wayland-only?). First-run check + Settings show these so a tarball
+/// install missing tools says so up front instead of dead buttons.
+const LINUX_HELPER_TOOLS: &[(&str, &str, bool)] = &[
+    ("ydotool", "mousepad/keyboard control from phone", false),
+    ("wtype", "typing text from phone (Wayland)", true),
+    ("wl-copy", "clipboard sync (Wayland)", true),
+    ("wl-paste", "clipboard sync (Wayland)", true),
+    ("playerctl", "media control", false),
+    ("xdg-open", "opening shared URLs", false),
+];
+
+fn missing_linux_tools(wayland: bool, present: impl Fn(&str) -> bool) -> Vec<&'static str> {
+    LINUX_HELPER_TOOLS.iter()
+        .filter(|(_, _, wayland_only)| wayland || !wayland_only)
+        .filter(|(prog, _, _)| !present(prog))
+        .map(|(prog, _, _)| *prog)
+        .collect()
+}
+
+/// Is a ydotoold socket reachable? ydotool client default path, or
+/// $YDOTOOL_SOCKET. Presence of the binary alone does not mean the
+/// daemon runs — that was the silent-failure mode on the Pi.
+fn ydotool_socket_present() -> bool {
+    if let Ok(p) = std::env::var("YDOTOOL_SOCKET") {
+        if Path::new(&p).exists() { return true; }
+    }
+    Path::new("/tmp/.ydotool_socket").exists()
+        || std::env::var_os("HOME")
+            .map(|h| Path::new(&h).join(".ydotool_socket").exists())
+            .unwrap_or(false)
+}
 
 // ------------------------------------------------------------------ lock
 /// Linux lock attempts in order: (command, stays_running). loginctl first
@@ -2877,6 +2918,39 @@ impl eframe::App for App {
             });
         });
 
+        // First-run helper-tool check (Linux tarball installs; the .deb
+        // installs these as dependencies and enables ydotoold in postinst).
+        #[cfg(target_os = "linux")]
+        if !self.cfg.setup_dismissed {
+            let missing = missing_linux_tools(is_wayland(), which);
+            let daemon_down = which("ydotool") && !ydotool_socket_present();
+            if !missing.is_empty() || daemon_down {
+                egui::TopBottomPanel::top("setup").show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.strong("⚠ Setup needed for remote control / clipboard / media");
+                    if !missing.is_empty() {
+                        ui.label(format!("Missing tools: {}", missing.join(", ")));
+                    }
+                    if daemon_down {
+                        ui.label("ydotool is installed but its daemon (ydotoold) is not running, so mousepad/keyboard control will fail.");
+                    }
+                    ui.label("The .deb package installs and enables all of this automatically. For tarball installs run:");
+                    ui.monospace(LINUX_TOOLS_APT_CMD);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy install command").clicked() {
+                            ui.ctx().copy_text(format!(
+                                "{LINUX_TOOLS_APT_CMD} && sudo systemctl enable --now ydotool 2>/dev/null || sudo systemctl enable --now glassconnect-ydotoold"));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.cfg.setup_dismissed = true;
+                            self.cfg.save(&self.cfg_path);
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+            }
+        }
+
         // Pairing panel — prominent, above everything, until accepted/rejected.
         if let Some(peer) = self.pending_pair.clone() {
             if let Some(c) = self.conns.get(&peer).cloned() {
@@ -3438,6 +3512,26 @@ impl App {
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             ui.label("Tray icon: shown in the system tray/menu bar.");
 
+            #[cfg(target_os = "linux")]
+            {
+                ui.separator();
+                ui.strong("Linux helper tools (installed automatically by the .deb)");
+                for (prog, what, wayland_only) in LINUX_HELPER_TOOLS {
+                    if *wayland_only && !is_wayland() { continue; }
+                    let ok = which(prog);
+                    ui.label(format!("{} {prog} — {what}", if ok { "✓" } else { "✗ missing:" }));
+                }
+                ui.label(format!("{} ydotoold daemon socket", if ydotool_socket_present() { "✓" } else { "✗ not running:" }));
+                ui.horizontal(|ui| {
+                    if ui.button("Copy install command").clicked() {
+                        ui.ctx().copy_text(LINUX_TOOLS_APT_CMD.to_string());
+                    }
+                    if self.cfg.setup_dismissed && ui.button("Show setup banner again").clicked() {
+                        self.cfg.setup_dismissed = false;
+                    }
+                });
+            }
+
             ui.separator();
             if ui.button("Copy diagnostics").clicked() {
                 let diag = format!(
@@ -3669,6 +3763,19 @@ mod tests {
         // No session id: plain lock-session, no empty arg.
         assert_eq!(lock_candidates(None)[0].0, spec(&["loginctl", "lock-session"]));
         assert_eq!(lock_candidates(Some(""))[0].0, spec(&["loginctl", "lock-session"]));
+    }
+
+    #[test]
+    fn missing_tools_first_run_check() {
+        // Wayland, nothing installed: every helper reported.
+        assert_eq!(missing_linux_tools(true, |_| false),
+                   ["ydotool", "wtype", "wl-copy", "wl-paste", "playerctl", "xdg-open"]);
+        // X11: Wayland-only tools not required.
+        assert_eq!(missing_linux_tools(false, |_| false),
+                   ["ydotool", "playerctl", "xdg-open"]);
+        // Deb install (all present): no banner.
+        assert!(missing_linux_tools(true, |_| true).is_empty());
+        assert!(LINUX_TOOLS_APT_CMD.contains("ydotool wtype wl-clipboard playerctl xdg-utils"));
     }
 
     #[test]

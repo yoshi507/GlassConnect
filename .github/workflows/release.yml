@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version tag, e.g. v0.2.3"
+        description: "Version tag, e.g. v0.2.4"
         required: true
-        default: "v0.2.3"
+        default: "v0.2.4"
 env:
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 permissions:
@@ -37,32 +37,18 @@ jobs:
           echo "Highest GLIBC symbol: $MAX"
           [ "$(printf '%s\nGLIBC_2.35\n' "$MAX" | sort -V | tail -1)" = "GLIBC_2.35" ] || { echo "glibc floor too new: $MAX" >&2; exit 1; }
           ldd target/release/glassconnect
-      - name: Package deb + tar
+      - name: Package deb + tar (helper tools are deb dependencies)
         run: |
           VERSION=${VERSION#v}
-          mkdir -p pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications
-          cp target/release/glassconnect pkg/usr/bin/
-          cat > pkg/DEBIAN/control <<CTL
-          Package: glassconnect
-          Version: ${VERSION}-1
-          Section: utils
-          Priority: optional
-          Architecture: ${{ matrix.deb_arch }}
-          Maintainer: yoshi507
-          Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2, libssl3
-          Description: GlassConnect desktop - phone/desktop bridge with screen both ways
-          CTL
-          cat > pkg/usr/share/applications/glassconnect.desktop <<DESK
-          [Desktop Entry]
-          Name=GlassConnect
-          Exec=glassconnect
-          Type=Application
-          Categories=Utility;Network;
-          DESK
-          dpkg-deb --build --root-owner-group pkg "glassconnect_${VERSION}-1_${{ matrix.deb_arch }}.deb"
-          dpkg-deb -f "glassconnect_${VERSION}-1_${{ matrix.deb_arch }}.deb" Package Version Architecture Depends
-          tar -czf "GlassConnect-v${VERSION}-linux-${{ matrix.tar_arch }}.tar.gz" -C target/release glassconnect
+          bash scripts/package-linux.sh "$VERSION" "${{ matrix.deb_arch }}" "${{ matrix.tar_arch }}" target/release/glassconnect
           sha256sum glassconnect_*.deb GlassConnect-*.tar.gz > ${{ matrix.sums }}
+      - name: Clean-container apt resolve (public install must just work)
+        run: |
+          VERSION=${VERSION#v}
+          docker run --rm -v "$PWD:/pkg:ro" ubuntu:24.04 bash -c "
+            apt-get update -qq &&
+            apt-get install -y --dry-run /pkg/glassconnect_${VERSION}-1_${{ matrix.deb_arch }}.deb &&
+            echo APT-RESOLVE-OK"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.deb_arch }}
@@ -139,7 +125,7 @@ jobs:
           [ "$DIGEST" = "58f3e5ad53a8eddb775ab539b532cb54a8752ac1144d53af8af4e6e99d18af37" ] || { echo "signing cert changed! install-over would break"; exit 1; }
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
           "$AAPT" dump badging "GlassConnect-v${VERSION}.apk" | head -1 | tee badging.txt
-          grep -q "versionCode='5'" badging.txt && grep -q "versionName='0.2.3'" badging.txt
+          grep -q "versionCode='6'" badging.txt && grep -q "versionName='0.2.4'" badging.txt
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

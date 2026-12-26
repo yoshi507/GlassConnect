@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.2.4 — 2026-12-26
+- Linux .deb is now a one-step public install: `ydotool (>= 1.0)`,
+  `wtype`, `wl-clipboard`, `playerctl` and `xdg-utils` are package
+  `Depends` (xclip/volume tools are `Recommends`), so
+  `sudo apt install ./glassconnect_0.2.4-1_*.deb` pulls everything in —
+  no manual package installs. Maintainer scripts enable the ydotool
+  daemon (distro unit if present, else shipped
+  `glassconnect-ydotoold.service`), install a uinput udev rule, and add
+  the installing user to the `input` group.
+- Desktop first-run helper-tool check: tarball installs missing tools
+  (or with ydotoold not running) get a banner naming what's missing
+  with a copyable install command; Settings shows per-tool status.
+  Windows/macOS need no helper tools.
+- CI: packaging extracted to `scripts/package-linux.sh` with a
+  Depends guard, and the release workflow apt-resolves the built .deb
+  in a clean ubuntu:24.04 container on both amd64 and arm64.
+- Android versionCode 6 / 0.2.4, same signing, installs over v0.2.3.
+
 ## v0.2.3 — 2026-12-25
 - Controls actually report back: every phone↔desktop action (lock,
   clipboard, share text/URL, media, mousepad/type, find/stop ringing,

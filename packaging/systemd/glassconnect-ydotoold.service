@@ -1,0 +1,16 @@
+[Unit]
+Description=ydotool daemon for GlassConnect remote input
+Documentation=https://github.com/yoshi507/GlassConnect
+After=multi-user.target
+
+[Service]
+Type=simple
+# Socket at ydotool's default client path, usable by the input group
+# (postinst adds the installing user). Daemon runs as root only to own
+# /dev/uinput; it accepts input events from socket clients.
+ExecStart=/usr/bin/ydotoold --socket-path=/tmp/.ydotool_socket --socket-perm=0660 --socket-own=root:input
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

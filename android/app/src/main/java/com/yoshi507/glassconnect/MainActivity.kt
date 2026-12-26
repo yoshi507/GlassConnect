@@ -145,7 +145,7 @@ fun GlassApp() {
     val selected = state.devices.firstOrNull { it.id == state.selectedId }
     val version = remember {
         try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-        catch (_: Exception) { null } ?: "0.2.3"
+        catch (_: Exception) { null } ?: "0.2.4"
     }
     val tabs = listOf("Devices" to "◉", "Controls" to "✦", "Screen" to "▣",
         "More" to "☰", "Setup" to "⚙")
@@ -1030,7 +1030,7 @@ fun SetupTab(state: UiState, store: Store) {
         SectionCard("Diagnostics") {
             val version = remember {
                 try { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-                catch (_: Exception) { null } ?: "0.2.3"
+                catch (_: Exception) { null } ?: "0.2.4"
             }
             Text("GlassConnect v$version · id ${store.deviceId.take(8)}… · " +
                 "trusted ${store.trusted().size} · " +

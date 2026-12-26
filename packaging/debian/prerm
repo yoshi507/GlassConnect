@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stop only OUR ydotoold unit on removal; never touch a distro ydotool
+# service the user may rely on for other things. Best-effort.
+set -e
+case "$1" in
+  remove|deconfigure)
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl disable --now glassconnect-ydotoold.service 2>/dev/null || true
+    fi
+    ;;
+esac
+exit 0
