@@ -12,8 +12,8 @@ android {
         targetSdk = 35
         // Tree was 2/0.2.0; installed 0.2.1 is presumed code 3, 0.2.2 was
         // code 4, so 5 installs over all with the stable signing key.
-        versionCode = 6
-        versionName = "0.2.4"
+        versionCode = 7
+        versionName = "0.2.5"
     }
     signingConfigs {
         create("release") {

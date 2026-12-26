@@ -349,10 +349,24 @@ fun ScreenConsentCard() {
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            NetService.instance?.startPhoneShare(result.resultCode, result.data!!)
+            // Consent is single-use and the mediaProjection foreground
+            // service must be promoted before it is consumed — both
+            // happen inside startPhoneShare, in that order.
+            val svc = NetService.instance
+            if (svc == null) {
+                AppState.log("screen share approved but service is not running")
+                toastUi(context, "✗ screen share: GlassConnect service is not " +
+                    "running — start it, then ask from the desktop again", long = true)
+                AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+            } else svc.startPhoneShare(result.resultCode, result.data!!)
         } else {
-            AppState.log("screen sharing declined")
-            AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+            // Tell the desktop instead of leaving it waiting for a picture.
+            val svc = NetService.instance
+            if (svc != null) svc.declinePhoneShare("declined in the Android dialog")
+            else {
+                AppState.log("screen sharing declined")
+                AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+            }
         }
     }
     Card(Modifier.fillMaxWidth().padding(vertical = 6.dp),
@@ -368,11 +382,24 @@ fun ScreenConsentCard() {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()) {
                 Button(onClick = {
-                    val mgr = context.getSystemService(MediaProjectionManager::class.java)
-                    launcher.launch(mgr.createScreenCaptureIntent())
+                    try {
+                        val mgr = context.getSystemService(MediaProjectionManager::class.java)
+                            ?: throw IllegalStateException("no screen-capture service")
+                        launcher.launch(mgr.createScreenCaptureIntent())
+                    } catch (e: Exception) {
+                        AppState.log("screen consent dialog failed: ${e.message}")
+                        toastUi(context, "✗ screen share: Android would not show " +
+                            "the capture dialog (${e.message ?: e.javaClass.simpleName})",
+                            long = true)
+                        NetService.instance?.declinePhoneShare(
+                            "Android would not show the capture dialog")
+                    }
                 }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Approve…") }
                 OutlinedButton(onClick = {
-                    AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+                    val svc = NetService.instance
+                    if (svc != null) svc.declinePhoneShare("ignored on the phone")
+                    else AppState.update { it.copy(pendingScreenPeer = null,
+                        screenStatus = "") }
                 }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text("Ignore") }
             }
         }
@@ -743,29 +770,72 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                 }
             } else {
                 Spacer(Modifier.height(10.dp))
+                // ONE gesture handler: the old separate tap+drag detectors
+                // both fired, so ending a drag also clicked, and drag
+                // samples flooded the link unthrottled. Tap = short press
+                // with little movement; drag = throttled swipe (desktop
+                // treats swipe x/y as pointer-move-to).
                 Image(bmp.asImageBitmap(), contentDescription = "Desktop screen",
                     modifier = Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .aspectRatio(bmp.width.toFloat() / bmp.height.toFloat())
                         .pointerInput(peer) {
-                            detectTapGestures { offset ->
-                                NetService.instance?.send(peer, msg("screen_input", "kind" to "tap",
-                                    "x" to (offset.x / size.width).toDouble(),
-                                    "y" to (offset.y / size.height).toDouble(),
+                            fun sendInput(kind: String, x: Float, y: Float) {
+                                val svcNow = NetService.instance
+                                if (svcNow == null) toastUi(context,
+                                    "✗ desktop control: service is not running",
+                                    long = true)
+                                else svcNow.send(peer, msg("screen_input",
+                                    "kind" to kind,
+                                    "x" to (x / size.width).toDouble().coerceIn(0.0, 1.0),
+                                    "y" to (y / size.height).toDouble().coerceIn(0.0, 1.0),
                                     "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
                             }
-                        }
-                        .pointerInput(peer) {
-                            detectDragGestures(
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    NetService.instance?.send(peer, msg("screen_input", "kind" to "swipe",
-                                        "x" to (change.position.x / size.width).toDouble(),
-                                        "y" to (change.position.y / size.height).toDouble(),
-                                        "x2" to 0.0, "y2" to 0.0, "text" to "", "key" to ""))
-                                })
+                            awaitPointerEventScope {
+                                var downX = 0f; var downY = 0f; var downMs = 0L
+                                var dragging = false; var lastSwipeMs = 0L
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull() ?: continue
+                                    val now = SystemClock.uptimeMillis()
+                                    when {
+                                        change.pressed && !change.previousPressed -> {
+                                            downX = change.position.x
+                                            downY = change.position.y
+                                            downMs = now; dragging = false
+                                            change.consume()
+                                        }
+                                        change.pressed && change.previousPressed -> {
+                                            val dx = change.position.x - downX
+                                            val dy = change.position.y - downY
+                                            if (dx * dx + dy * dy > 24f * 24f) dragging = true
+                                            if (dragging && now - lastSwipeMs >= 50) {
+                                                lastSwipeMs = now
+                                                sendInput("swipe", change.position.x,
+                                                    change.position.y)
+                                            }
+                                            if (dragging) change.consume()
+                                        }
+                                        !change.pressed && change.previousPressed -> {
+                                            if (dragging) {
+                                                // Land the pointer where the
+                                                // finger actually stopped.
+                                                sendInput("swipe", change.position.x,
+                                                    change.position.y)
+                                            } else if (now - downMs < 600) {
+                                                sendInput("tap", change.position.x,
+                                                    change.position.y)
+                                            }
+                                            dragging = false
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                            }
                         })
                 Text("frame #${state.screenSeq}", fontSize = 12.sp, color = Muted)
+            }
+            if (state.viewingDesktop) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(typeText, { typeText = it },
                     label = { Text("Type on desktop") }, singleLine = true,
@@ -780,6 +850,10 @@ fun ScreenTab(state: UiState, selected: DeviceUi?, goDevices: () -> Unit) {
                         act("enter key", msg("screen_input", "kind" to "key",
                             "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
                             "text" to "", "key" to "enter")) },
+                    ActionItem("Backspace", enabled) {
+                        act("backspace key", msg("screen_input", "kind" to "key",
+                            "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,
+                            "text" to "", "key" to "backspace")) },
                     ActionItem("Esc", enabled) {
                         act("esc/back", msg("screen_input", "kind" to "back",
                             "x" to 0.0, "y" to 0.0, "x2" to 0.0, "y2" to 0.0,

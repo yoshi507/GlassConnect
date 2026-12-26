@@ -594,9 +594,9 @@ fn is_wayland() -> bool {
 /// ydotool daemon + input group, so deb users never see this. It is the
 /// fallback for tarball installs.
 const LINUX_TOOLS_APT_CMD: &str =
-    "sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils";
+    "sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils grim swaylock";
 const INPUT_SETUP_HINT: &str = "setup (tarball installs only; the .deb does this for you): \
-    sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils; \
+    sudo apt install ydotool wtype wl-clipboard playerctl xdg-utils grim swaylock; \
     sudo systemctl enable --now ydotool (or glassconnect-ydotoold; add your user to the \
     input group: sudo usermod -aG input $USER, then log out and back in)";
 
@@ -610,6 +610,8 @@ const LINUX_HELPER_TOOLS: &[(&str, &str, bool)] = &[
     ("wl-paste", "clipboard sync (Wayland)", true),
     ("playerctl", "media control", false),
     ("xdg-open", "opening shared URLs", false),
+    ("grim", "sharing this desktop's screen (Wayland)", true),
+    ("swaylock", "locking this desktop from the phone (Wayland)", true),
 ];
 
 fn missing_linux_tools(wayland: bool, present: impl Fn(&str) -> bool) -> Vec<&'static str> {
@@ -634,67 +636,175 @@ fn ydotool_socket_present() -> bool {
 }
 
 // ------------------------------------------------------------------ lock
-/// Linux lock attempts in order: (command, stays_running). loginctl first
-/// (works on Pi OS Wayland/labwc and most systemd desktops), then the
-/// freedesktop ScreenSaver D-Bus interface, xdg-screensaver, the desktop
-/// screensaver commands, and finally standalone lockers — those stay
-/// running until unlock, so they are spawn-checked, never waited on.
-fn lock_candidates(session_id: Option<&str>) -> Vec<(CmdSpec, bool)> {
-    let mut v: Vec<(CmdSpec, bool)> = Vec::new();
-    let mut first = spec(&["loginctl", "lock-session"]);
+/// How a lock attempt is judged. `loginctl lock-session` and
+/// `dbus-send` (without --print-reply) exit 0 even when nothing is
+/// listening — on Pi OS labwc that was a false "locked" ack while the
+/// desktop stayed open. So: a real locker process is spawn-checked
+/// (still running after a grace period = it holds the session lock),
+/// loginctl is only believed once the session actually reports locked
+/// (LockedHint, set by the DE/locker) or a locker process appears
+/// (swayidle-style listeners), and the ScreenSaver D-Bus call must get
+/// a reply from a real service.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LockKind {
+    /// Standalone locker: stays running until unlock.
+    Locker,
+    /// Command whose exit 0 is meaningful (desktop screensaver, xdg).
+    Command,
+    /// loginctl: exit 0 proves nothing; verify afterwards.
+    Loginctl,
+    /// ScreenSaver D-Bus method call: a reply proves a service exists.
+    ScreenSaverDbus,
+}
+
+const WAYLAND_LOCKERS: &[&str] = &["swaylock", "gtklock", "waylock", "hyprlock"];
+
+/// Linux lock attempts in order. Wayland (labwc/Pi OS): actual lockers
+/// first, then verified loginctl, then ScreenSaver D-Bus (GNOME/KDE).
+/// xdg-screensaver / X11 screensaver commands are deliberately absent
+/// on Wayland: they can exit 0 without locking anything there.
+/// X11 (Mint/Cinnamon etc.): the desktop's own screensaver command
+/// first, then xdg-screensaver, D-Bus, verified loginctl, i3lock.
+fn lock_candidates(session_id: Option<&str>, wayland: bool) -> Vec<(CmdSpec, LockKind)> {
+    let mut v: Vec<(CmdSpec, LockKind)> = Vec::new();
+    let mut loginctl = spec(&["loginctl", "lock-session"]);
     if let Some(id) = session_id.filter(|s| !s.is_empty()) {
-        first.push(id.to_string());
+        loginctl.push(id.to_string());
     }
-    v.push((first, false));
-    v.push((spec(&["loginctl", "lock-sessions"]), false));
-    v.push((
-        spec(&[
-            "gdbus", "call", "--session", "--dest", "org.freedesktop.ScreenSaver",
-            "--object-path", "/org/freedesktop/ScreenSaver", "--method",
-            "org.freedesktop.ScreenSaver.Lock",
-        ]),
-        false,
-    ));
-    v.push((
-        spec(&[
-            "dbus-send", "--session", "--type=method_call",
-            "--dest=org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
-            "org.freedesktop.ScreenSaver.Lock",
-        ]),
-        false,
-    ));
-    v.push((spec(&["xdg-screensaver", "lock"]), false));
-    for prog in [
-        "cinnamon-screensaver-command",
-        "mate-screensaver-command",
-        "xfce4-screensaver-command",
-        "gnome-screensaver-command",
-    ] {
-        v.push((vec![prog.to_string(), "--lock".to_string()], false));
-    }
-    for prog in ["swaylock", "gtklock", "hyprlock", "i3lock"] {
-        v.push((spec(&[prog]), true));
+    let gdbus = spec(&[
+        "gdbus", "call", "--session", "--dest", "org.freedesktop.ScreenSaver",
+        "--object-path", "/org/freedesktop/ScreenSaver", "--method",
+        "org.freedesktop.ScreenSaver.Lock",
+    ]);
+    // --print-reply: without it dbus-send exits 0 without waiting for
+    // (or even having) a recipient — another false success.
+    let dbus_send = spec(&[
+        "dbus-send", "--session", "--print-reply", "--reply-timeout=2000",
+        "--type=method_call", "--dest=org.freedesktop.ScreenSaver",
+        "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver.Lock",
+    ]);
+    if wayland {
+        for prog in WAYLAND_LOCKERS {
+            v.push((spec(&[prog]), LockKind::Locker));
+        }
+        v.push((loginctl, LockKind::Loginctl));
+        v.push((gdbus, LockKind::ScreenSaverDbus));
+        v.push((dbus_send, LockKind::ScreenSaverDbus));
+    } else {
+        for prog in [
+            "cinnamon-screensaver-command",
+            "mate-screensaver-command",
+            "xfce4-screensaver-command",
+            "gnome-screensaver-command",
+        ] {
+            v.push((vec![prog.to_string(), "--lock".to_string()], LockKind::Command));
+        }
+        v.push((spec(&["xdg-screensaver", "lock"]), LockKind::Command));
+        v.push((gdbus, LockKind::ScreenSaverDbus));
+        v.push((dbus_send, LockKind::ScreenSaverDbus));
+        v.push((loginctl, LockKind::Loginctl));
+        v.push((spec(&["i3lock"]), LockKind::Locker));
     }
     v
+}
+
+/// Parse `loginctl show-session <id> -p LockedHint` output.
+fn parse_locked_hint(out: &str) -> Option<bool> {
+    out.lines().find_map(|l| {
+        let v = l.trim().strip_prefix("LockedHint=")?;
+        match v.trim() {
+            "yes" | "true" => Some(true),
+            "no" | "false" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+fn session_locked_hint(session_id: Option<&str>) -> Option<bool> {
+    let mut cmd = spec(&["loginctl", "show-session"]);
+    if let Some(id) = session_id.filter(|s| !s.is_empty()) {
+        cmd.push(id.to_string());
+    }
+    cmd.push("-p".into());
+    cmd.push("LockedHint".into());
+    run_checked(&cmd, Duration::from_secs(2))
+        .ok()
+        .and_then(|out| parse_locked_hint(&out))
+}
+
+/// Is a known locker process already running (ours, swayidle's, the
+/// user's)? Covers listeners that lock without setting LockedHint.
+fn locker_process_running() -> Option<&'static str> {
+    if !which("pgrep") {
+        return None;
+    }
+    let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+    WAYLAND_LOCKERS.iter().chain(["i3lock"].iter()).copied().find(|prog| {
+        // Scope to our user: another user's locker is not our lock.
+        let mut cmd = spec(&["pgrep", "-x"]);
+        if let Some(u) = &user {
+            cmd.push("-u".into());
+            cmd.push(u.clone());
+        }
+        cmd.push(prog.to_string());
+        run_checked(&cmd, Duration::from_secs(2)).is_ok()
+    })
+}
+
+/// After a loginctl lock request, wait briefly for proof: LockedHint
+/// flips (GNOME/KDE/Cinnamon) or a locker process appears (swayidle
+/// listener on labwc/sway). No proof = not locked, however loginctl
+/// exited.
+fn verify_loginctl_lock(session_id: Option<&str>) -> std::result::Result<String, String> {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    loop {
+        if session_locked_hint(session_id) == Some(true) {
+            return Ok("locked via loginctl (session reports LockedHint=yes)".into());
+        }
+        if let Some(prog) = locker_process_running() {
+            return Ok(format!("locked via loginctl ({prog} is running)"));
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "loginctl lock-session exited ok but nothing locked the session \
+                 (no locker listening — install swaylock: sudo apt install swaylock)"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 fn lock_desktop() -> std::result::Result<String, String> {
     #[cfg(target_os = "linux")]
     {
+        // Already locked by a running locker: say so instead of
+        // spawning a second one (which fails with "already locked").
+        if let Some(prog) = locker_process_running() {
+            return Ok(format!("already locked ({prog} is running)"));
+        }
         let session = std::env::var("XDG_SESSION_ID").ok();
+        let wayland = is_wayland();
         let mut attempts: Vec<String> = Vec::new();
-        for (cmd, stays_running) in lock_candidates(session.as_deref()) {
+        for (cmd, kind) in lock_candidates(session.as_deref(), wayland) {
             if !which(&cmd[0]) {
                 attempts.push(format!("{} not installed", cmd[0]));
                 continue;
             }
-            let r = if stays_running {
-                spawn_brief(&cmd, Duration::from_millis(400), None)
-            } else {
-                run_checked(&cmd, Duration::from_secs(3)).map(|_| String::new())
+            let r = match kind {
+                LockKind::Locker => {
+                    spawn_brief(&cmd, Duration::from_millis(1000), None)
+                        .map(|_| format!("locked via {}", cmd.join(" ")))
+                }
+                LockKind::Command | LockKind::ScreenSaverDbus => {
+                    run_checked(&cmd, Duration::from_secs(3))
+                        .map(|_| format!("locked via {}", cmd.join(" ")))
+                }
+                LockKind::Loginctl => run_checked(&cmd, Duration::from_secs(3))
+                    .and_then(|_| verify_loginctl_lock(session.as_deref())),
             };
             match r {
-                Ok(_) => return Ok(format!("locked via {}", cmd.join(" "))),
+                Ok(m) => return Ok(m),
                 Err(e) => attempts.push(e),
             }
         }
@@ -1029,6 +1139,23 @@ fn ydotool_click_spec(button: &str) -> CmdSpec {
     };
     spec(&["ydotool", "click", code])
 }
+/// ydotool click codes are bit flags: 0x40 = press, 0x80 = release,
+/// low bits select the button (0 left, 1 right, 2 middle); 0xC0 is
+/// press+release. Drag needs press and release as separate commands.
+fn ydotool_press_spec(button: &str) -> CmdSpec {
+    spec(&["ydotool", "click", match button {
+        "right" => "0x41",
+        "middle" => "0x42",
+        _ => "0x40",
+    }])
+}
+fn ydotool_release_spec(button: &str) -> CmdSpec {
+    spec(&["ydotool", "click", match button {
+        "right" => "0x81",
+        "middle" => "0x82",
+        _ => "0x80",
+    }])
+}
 fn ydotool_key_spec(code: u16) -> CmdSpec {
     vec![
         "ydotool".into(),
@@ -1130,20 +1257,40 @@ fn remote_input_attempts(
                 ydotool_attempts.push(InputAttempt::Cmds("ydotool mousemove (legacy)".into(), vec![legacy]));
             }
         }
-        "mouse_click" => {
+        // mouse_click: (0,0) means "click where the pointer is"
+        // (mousepad). mouse_click_at: screen-view tap — always move
+        // first, including to the top-left corner (0,0).
+        "mouse_click" | "mouse_click_at" => {
             if ydotool {
+                let at = kind == "mouse_click_at" || x != 0.0 || y != 0.0;
                 let mut cmds = Vec::new();
-                if x != 0.0 || y != 0.0 {
+                if at {
                     cmds.push(ydotool_move_spec(x.round() as i32, y.round() as i32, true));
                 }
                 cmds.push(ydotool_click_spec(button));
                 let mut legacy = Vec::new();
-                if x != 0.0 || y != 0.0 {
+                if at {
                     legacy.push(ydotool_legacy_move_spec(x.round() as i32, y.round() as i32, true));
                 }
                 legacy.push(ydotool_legacy_click_spec(button));
                 ydotool_attempts.push(InputAttempt::Cmds("ydotool click".into(), cmds));
                 ydotool_attempts.push(InputAttempt::Cmds("ydotool click (legacy)".into(), legacy));
+            }
+        }
+        // Screen-view swipe: drag from (x,y) to (dx,dy) — dx/dy carry
+        // the absolute end point here, not a delta. (This used to be
+        // mapped to a bare mouse_move, so swipes never dragged.)
+        "mouse_drag" => {
+            if ydotool {
+                ydotool_attempts.push(InputAttempt::Cmds(
+                    "ydotool drag".into(),
+                    vec![
+                        ydotool_move_spec(x.round() as i32, y.round() as i32, true),
+                        ydotool_press_spec(button),
+                        ydotool_move_spec(dx, dy, true),
+                        ydotool_release_spec(button),
+                    ],
+                ));
             }
         }
         "scroll" => {
@@ -1232,8 +1379,8 @@ fn enigo_remote_input(
                 en.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs)
             }
         }
-        "mouse_click" => {
-            if x != 0.0 || y != 0.0 {
+        "mouse_click" | "mouse_click_at" => {
+            if kind == "mouse_click_at" || x != 0.0 || y != 0.0 {
                 let _ = en.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs);
             }
             let b = match button {
@@ -1242,6 +1389,19 @@ fn enigo_remote_input(
                 _ => Button::Left,
             };
             en.button(b, Direction::Click)
+        }
+        "mouse_drag" => {
+            let b = match button {
+                "right" => Button::Right,
+                "middle" => Button::Middle,
+                _ => Button::Left,
+            };
+            let _ = en.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs);
+            let pressed = en.button(b, Direction::Press);
+            let moved = en.move_mouse(dx, dy, Coordinate::Abs);
+            // Always release, even if press/move reported an error.
+            let released = en.button(b, Direction::Release);
+            pressed.and(moved).and(released)
         }
         "scroll" => en.scroll(dy, Axis::Vertical),
         "key" => {
@@ -1314,6 +1474,12 @@ fn apply_remote_input(
                 }
                 if ok {
                     return Ok(format!("{kind} via {method}"));
+                }
+                if kind == "mouse_drag" && method.starts_with("ydotool") {
+                    // The press may have landed before the failure;
+                    // never leave the button held down on the desktop.
+                    let _ = run_checked(&ydotool_release_spec(button),
+                                        Duration::from_millis(700));
                 }
             }
             InputAttempt::Enigo => {
@@ -1553,7 +1719,7 @@ fn open_share_url(raw: &str) -> std::result::Result<String, String> {
     let cmd = share_url_spec(&url, std::env::consts::OS);
     // Checked: an immediate xdg-open failure (no browser, bad handler) is
     // reported; still running after the grace period = browser launching.
-    spawn_brief(&cmd, Duration::from_millis(700), None)
+    spawn_brief(&cmd, Duration::from_millis(1000), None)
         .map(|_| format!("opened {url} via {}", cmd[0]))
 }
 
@@ -1760,15 +1926,151 @@ fn control_worker(rx: mpsc::Receiver<ControlJob>, tx: EventTx) {
 }
 
 // ------------------------------------------------------------------ screen capture
+/// grim command for one Wayland frame: wlr-screencopy (labwc, sway,
+/// Hyprland, …), cursor included so the phone user can see the pointer
+/// they are moving, PPM to stdout — no PNG/JPEG decode step and no
+/// temp file, just a header + raw RGB we resize/JPEG ourselves.
+fn grim_spec() -> CmdSpec {
+    spec(&["grim", "-c", "-t", "ppm", "-"])
+}
+
+/// Parse a binary PPM (P6, maxval 255) as grim writes it.
+/// Returns (width, height, RGB8). Header tokens may be separated by
+/// any whitespace and `#` comments; exactly one whitespace byte
+/// separates the header from the raster.
+fn parse_ppm(data: &[u8]) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+    let mut pos = 0usize;
+    let mut tokens: Vec<String> = Vec::new();
+    while tokens.len() < 4 {
+        // Skip whitespace and comments.
+        loop {
+            while pos < data.len() && data[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < data.len() && data[pos] == b'#' {
+                while pos < data.len() && data[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("truncated PPM header from grim".into());
+        }
+        tokens.push(String::from_utf8_lossy(&data[start..pos]).into_owned());
+    }
+    if tokens[0] != "P6" {
+        return Err(format!("unexpected grim output format {:?} (expected PPM P6)", tokens[0]));
+    }
+    let w: u32 = tokens[1].parse().map_err(|_| "bad PPM width from grim".to_string())?;
+    let h: u32 = tokens[2].parse().map_err(|_| "bad PPM height from grim".to_string())?;
+    let maxval: u32 = tokens[3].parse().map_err(|_| "bad PPM maxval from grim".to_string())?;
+    if maxval != 255 {
+        return Err(format!("unsupported PPM maxval {maxval} from grim"));
+    }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(format!("implausible grim frame size {w}x{h}"));
+    }
+    // One whitespace byte after maxval, then the raster.
+    if pos < data.len() && data[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let need = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(3))
+        .ok_or("grim frame too large")?;
+    let raster = data.get(pos..).ok_or("truncated PPM raster from grim")?;
+    if raster.len() < need {
+        return Err(format!(
+            "truncated PPM raster from grim ({} of {need} bytes)", raster.len()));
+    }
+    Ok((w, h, raster[..need].to_vec()))
+}
+
+/// Run a command capturing binary stdout, with a timeout and a size
+/// cap (grim PPM frames are megabytes; a runaway helper must not OOM
+/// the Pi). Errors carry stderr like run_checked.
+fn run_checked_bytes(
+    spec: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut child = spawn_piped(spec)?;
+    let out_reader = child.stdout.take().map(|mut r| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.by_ref().take(max_bytes as u64 + 1).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let err_reader = spawn_reader(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_reader
+                    .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+                    .unwrap_or_default();
+                let stderr = join_reader_timeout(err_reader, Duration::from_millis(200));
+                if !status.success() {
+                    return Err(format!(
+                        "{} exited with {}{}",
+                        spec.join(" "), status, stderr_suffix(&stderr)));
+                }
+                if stdout.len() > max_bytes {
+                    return Err(format!("{} output exceeded {max_bytes} bytes", spec[0]));
+                }
+                return Ok(stdout);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stderr = join_reader_timeout(err_reader, Duration::from_millis(50));
+                    return Err(format!(
+                        "{} timed out after {:.1}s{}",
+                        spec.join(" "), timeout.as_secs_f32(), stderr_suffix(&stderr)));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(format!("waiting for {} failed: {e}", spec[0])),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_wayland_grim() -> std::result::Result<(u32, u32, Vec<u8>), String> {
+    if !which("grim") {
+        return Err("grim is not installed, so this Wayland desktop cannot be \
+                    shared — install it: sudo apt install grim".into());
+    }
+    // 96 MiB cap: a dual-4K PPM is ~50 MiB; anything beyond is bogus.
+    let data = run_checked_bytes(&grim_spec(), Duration::from_secs(5), 96 * 1024 * 1024)
+        .map_err(|e| format!(
+            "Wayland screen capture failed ({e}). grim needs a compositor with \
+             wlr-screencopy (labwc/sway/Hyprland); GNOME/KDE Wayland do not \
+             offer it to grim"))?;
+    parse_ppm(&data)
+}
+
 /// Capture one frame as RGB8 (width, height, pixels).
 fn capture_screen() -> std::result::Result<(u32, u32, Vec<u8>), String> {
     #[cfg(target_os = "linux")]
     {
+        // Wayland first: labwc etc. also set DISPLAY for XWayland, and
+        // capturing that X11 root gives a blank/black frame, not the
+        // desktop the user sees.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return capture_wayland_grim();
+        }
         if std::env::var_os("DISPLAY").is_none() {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                return Err("Wayland screen capture needs the xdg-desktop-portal ScreenCast flow, not implemented yet — log into an X11 session to share this desktop".into());
-            }
-            return Err("no DISPLAY set — cannot capture screen".into());
+            return Err("no WAYLAND_DISPLAY or DISPLAY set — cannot capture screen".into());
         }
         capture_x11()
     }
@@ -1813,8 +2115,10 @@ fn capture_x11() -> std::result::Result<(u32, u32, Vec<u8>), String> {
 fn encode_jpeg(w: u32, h: u32, rgb: &[u8], max_w: u32, quality: u8) -> std::result::Result<(u32, u32, Vec<u8>), String> {
     let img = image::RgbImage::from_raw(w, h, rgb.to_vec()).ok_or("bad frame buffer")?;
     let img = if w > max_w && max_w > 0 {
-        let nh = (h as f32 * max_w as f32 / w as f32) as u32;
-        image::imageops::resize(&img, max_w, nh.max(1), image::imageops::FilterType::Triangle)
+        let nh = ((h as f32 * max_w as f32 / w as f32) as u32).max(1);
+        // thumbnail (box filter) is far cheaper than Triangle resize on
+        // a full frame — this runs per frame on a Pi / old laptop.
+        image::imageops::thumbnail(&img, max_w, nh)
     } else { img };
     let (ow, oh) = (img.width(), img.height());
     let mut out = Cursor::new(Vec::new());
@@ -1824,14 +2128,23 @@ fn encode_jpeg(w: u32, h: u32, rgb: &[u8], max_w: u32, quality: u8) -> std::resu
 }
 
 fn start_screen_share(conn: ConnHandle, max_w: u32, quality: u32, stop: Arc<AtomicBool>, tx: EventTx) {
+    // grim is a fresh process + full-size PPM per frame on Wayland;
+    // ~6-7 fps there keeps a Pi 5 responsive, X11/Windows/macOS ~10.
+    let frame_interval = if cfg!(target_os = "linux") && is_wayland() {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_millis(100)
+    };
     std::thread::spawn(move || {
         let mut seq: u64 = 0;
         let mut quality = quality.clamp(20, 95) as u8;
         let mut max_w = if max_w == 0 { 1280 } else { max_w };
+        let mut consecutive_errors = 0u32;
         while !stop.load(Ordering::SeqCst) {
             let t0 = Instant::now();
             match capture_screen().and_then(|(w, h, rgb)| encode_jpeg(w, h, &rgb, max_w, quality)) {
                 Ok((w, h, jpeg)) => {
+                    consecutive_errors = 0;
                     // Adaptive: shrink if frames get heavy.
                     if jpeg.len() > 400_000 && quality > 35 { quality -= 10; }
                     if jpeg.len() > 700_000 && max_w > 640 { max_w = (max_w * 3) / 4; }
@@ -1840,14 +2153,19 @@ fn start_screen_share(conn: ConnHandle, max_w: u32, quality: u32, stop: Arc<Atom
                     if conn.send(&msg).is_err() { break; }
                 }
                 Err(e) => {
-                    let _ = tx.send(Event::ScreenError(e));
-                    break;
+                    // One transient grim/compositor hiccup must not kill
+                    // the share; a persistent failure (grim removed,
+                    // compositor gone) surfaces as a plain error.
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 5 {
+                        let _ = tx.send(Event::ScreenError(e));
+                        break;
+                    }
                 }
             }
-            // ~10 fps target, slower if capture/encode is slow.
             let elapsed = t0.elapsed();
-            if elapsed < Duration::from_millis(100) {
-                std::thread::sleep(Duration::from_millis(100) - elapsed);
+            if elapsed < frame_interval {
+                std::thread::sleep(frame_interval - elapsed);
             }
         }
     });
@@ -1871,6 +2189,37 @@ struct Incoming { name: String, size: u64, re: Reassembler }
 /// Coalesce consecutive mousepad moves from the same peer: sum relative
 /// deltas (or keep the latest absolute position) so a drag flood becomes
 /// one ydotool/enigo call per frame instead of a growing backlog.
+/// Queue an event, dropping stale phone screen frames: frames arrive
+/// at ~8 fps as large JPEGs and decoding+uploading one can take
+/// longer than that on a Pi, so an unbounded FIFO of frames made the
+/// view lag further and further behind (and buried taps/acks behind
+/// it). Only the newest frame per peer is worth showing.
+fn push_pending_event(pending: &mut VecDeque<Event>, ev: Event) {
+    if let Event::Msg(peer, _, Message::ScreenFrame { .. }) = &ev {
+        let peer = peer.clone();
+        pending.retain(|e| !matches!(
+            e, Event::Msg(p, _, Message::ScreenFrame { .. }) if *p == peer));
+    }
+    pending.push_back(ev);
+}
+
+/// Fit a frame of (fw, fh) into (avail_w, max_h) preserving aspect,
+/// so a tall portrait phone screen is wholly visible (with its
+/// controls) instead of running far below the window.
+fn fit_screen_size(avail_w: f32, max_h: f32, fw: f32, fh: f32) -> egui::Vec2 {
+    let scale = (avail_w / fw.max(1.0)).min(max_h / fh.max(1.0)).max(0.01);
+    egui::vec2((fw * scale).max(1.0), (fh * scale).max(1.0))
+}
+
+/// Map one screen_input coordinate to a native desktop pixel:
+/// 0..=1 is normalized against the shared (native) size, >1 is
+/// already pixels. Always clamped inside the desktop.
+fn screen_input_coord(v: f64, dim: u32) -> f64 {
+    let dim = dim.max(1) as f64;
+    let px = if v <= 1.0 { v * dim } else { v };
+    px.clamp(0.0, dim - 1.0)
+}
+
 fn try_merge_remote_move(back: &mut Event, ev: &Event) -> bool {
     let (
         Event::Msg(p1, c1, Message::RemoteInput { kind: k1, x: x1, y: y1, dx: dx1, dy: dy1, .. }),
@@ -2205,7 +2554,7 @@ impl App {
                     continue;
                 }
             }
-            self.pending_events.push_back(ev);
+            push_pending_event(&mut self.pending_events, ev);
         }
         let start = Instant::now();
         let mut processed = 0usize;
@@ -2293,6 +2642,8 @@ impl App {
                     if self.conns.get(&peer).map(|c| c.conn_id) == Some(conn_id) {
                         self.conns.remove(&peer);
                         self.gates.remove(&peer);
+                        self.screen_tex = None;
+                        self.viewing = false;
                         if self.pending_pair.as_deref() == Some(&peer) { self.pending_pair = None; }
                         self.log(format!("disconnected {peer}: {why}"));
                     }
@@ -2648,32 +2999,55 @@ impl App {
             Message::ScreenStop {} => {
                 self.stop_sharing();
                 self.viewing = false;
+                self.screen_tex = None;
                 self.log("screen stopped by peer");
             }
-            Message::ScreenFrame { seq, width, height, jpeg_b64 } => {
+            Message::ScreenFrame { seq, width: _, height: _, jpeg_b64 } => {
                 if !s.screen_view { return; }
                 match B64.decode(&jpeg_b64).ok()
                     .and_then(|j| image::load_from_memory(&j).ok()) {
                     Some(img) => {
                         let rgba = img.to_rgba8();
-                        let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
-                        self.screen_tex = Some(ctx.load_texture("phone-screen", color, egui::TextureOptions::LINEAR));
-                        self.screen_dims = (width, height);
+                        let (w, h) = (rgba.width(), rgba.height());
+                        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                            self.log(format!("bad screen frame size {w}x{h}"));
+                            return;
+                        }
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize], rgba.as_raw());
+                        // Reuse the texture: load_texture per frame
+                        // allocated a fresh GPU texture at ~8 fps and
+                        // churned the Pi's GPU/driver. set() re-uploads
+                        // into the same handle (resizing as needed).
+                        match &mut self.screen_tex {
+                            Some(tex) => tex.set(color, egui::TextureOptions::LINEAR),
+                            None => {
+                                self.screen_tex = Some(ctx.load_texture(
+                                    "phone-screen", color, egui::TextureOptions::LINEAR));
+                            }
+                        }
+                        // Decoded size is authoritative for aspect/tap
+                        // mapping, not the sender's claimed size.
+                        self.screen_dims = (w, h);
                         self.screen_seq = seq;
+                        self.viewing = true;
                     }
                     None => self.log("bad screen frame (JPEG decode failed)"),
                 }
             }
-            Message::ScreenInput { kind, x, y, x2: _, y2: _, text, key } => {
+            Message::ScreenInput { kind, x, y, x2, y2, text, key } => {
                 if !s.screen_share {
                     self.ack_feature_off(&peer, "screen_input", "Share this desktop's screen");
                     return;
                 }
-                // Coordinates may be normalized 0..1 or pixels of the shared frame.
-                let (sw, sh) = (self.share_dims.0 as f64, self.share_dims.1 as f64);
-                let px = if x <= 1.0 { x * sw } else { x };
-                let py = if y <= 1.0 { y * sh } else { y };
+                // Coordinates may be normalized 0..1 (the phone) or
+                // pixels; share_dims is the native desktop size from
+                // the capture probe, so taps land correctly even
+                // though frames are sent resized.
+                let px = screen_input_coord(x, self.share_dims.0);
+                let py = screen_input_coord(y, self.share_dims.1);
+                let px2 = screen_input_coord(x2, self.share_dims.0);
+                let py2 = screen_input_coord(y2, self.share_dims.1);
                 let remote = |kind: &str, x: f64, y: f64, button: &str, key: String, text: String| {
                     ControlKind::RemoteInput {
                         kind: kind.to_string(), x, y, dx: 0.0, dy: 0.0,
@@ -2681,8 +3055,16 @@ impl App {
                     }
                 };
                 let job = match kind.as_str() {
-                    "tap" => Some(remote("mouse_click", px, py, "left", String::new(), String::new())),
-                    "swipe" => Some(remote("mouse_move", px, py, "", String::new(), String::new())),
+                    "tap" => Some(remote("mouse_click_at", px, py, "left", String::new(), String::new())),
+                    // The phone streams swipe positions with x2=y2=0
+                    // (pointer follows the finger); a sender that
+                    // supplies an end point means a real drag.
+                    "swipe" if x2 == 0.0 && y2 == 0.0 =>
+                        Some(remote("mouse_move", px, py, "", String::new(), String::new())),
+                    "swipe" => Some(ControlKind::RemoteInput {
+                        kind: "mouse_drag".into(), x: px, y: py, dx: px2, dy: py2,
+                        button: "left".into(), key: String::new(), text: String::new(),
+                    }),
                     "key" => Some(remote("key", 0.0, 0.0, "", key, String::new())),
                     "text" => Some(remote("text", 0.0, 0.0, "", String::new(), text)),
                     "back" => Some(remote("key", 0.0, 0.0, "", "escape".into(), String::new())),
@@ -3233,10 +3615,14 @@ impl App {
                 if !self.viewing {
                     if ui.button("View phone screen").clicked() {
                         self.viewing = true;
-                        self.send_selected(&Message::ScreenStart { width: 1280, height: 720, quality: 70 });
+                        // Portrait phone: 720 wide is plenty on the
+                        // desktop and far cheaper to JPEG-decode and
+                        // upload per frame on a Pi than 1280.
+                        self.send_selected(&Message::ScreenStart { width: 720, height: 1280, quality: 70 });
                     }
                 } else if ui.button("Stop viewing").clicked() {
                     self.viewing = false;
+                    self.screen_tex = None;
                     self.send_selected(&Message::ScreenStop {});
                 }
                 if self.share_stop.is_none() {
@@ -3258,7 +3644,7 @@ impl App {
                 ui.label(format!("phone frame #{} ({}x{}) — click/drag to control", self.screen_seq, self.screen_dims.0, self.screen_dims.1));
                 let avail = ui.available_width().min(720.0);
                 let (fw, fh) = (self.screen_dims.0.max(1) as f32, self.screen_dims.1.max(1) as f32);
-                let size = egui::vec2(avail, avail * fh / fw);
+                let size = fit_screen_size(avail, 640.0, fw, fh);
                 let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                 ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 let norm = |p: egui::Pos2| (
@@ -3570,13 +3956,13 @@ impl App {
             ui.separator();
             if ui.button("Copy diagnostics").clicked() {
                 let diag = format!(
-                    "GlassConnect {VERSION}\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\ntools: playerctl={} ydotool={} wtype={} wl-copy={} wl-paste={} wpctl={} loginctl={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
+                    "GlassConnect {VERSION}\nname={} id={} port={}\nconfig={}\ntrusted={:?}\nconnected={:?}\ndiscovered={:?}\nbattery={:?}\ntools: playerctl={} ydotool={} wtype={} wl-copy={} wl-paste={} wpctl={} loginctl={} grim={} swaylock={}\nDISPLAY={:?} WAYLAND_DISPLAY={:?}\nlog tail:\n{}",
                     self.cfg.name, self.cfg.id, self.cfg.port,
                     self.cfg_path.display(),
                     self.trusted.lock().unwrap().devices.keys().collect::<Vec<_>>(),
                     self.conns.keys().collect::<Vec<_>>(),
                     self.devices.keys().collect::<Vec<_>>(),
-                    battery_status(), which("playerctl"), which("ydotool"), which("wtype"), which("wl-copy"), which("wl-paste"), which("wpctl"), which("loginctl"),
+                    battery_status(), which("playerctl"), which("ydotool"), which("wtype"), which("wl-copy"), which("wl-paste"), which("wpctl"), which("loginctl"), which("grim"), which("swaylock"),
                     std::env::var("DISPLAY").ok(), std::env::var("WAYLAND_DISPLAY").ok(),
                     self.log.iter().rev().take(20).cloned().collect::<Vec<_>>().join("\n"),
                 );
@@ -3787,17 +4173,95 @@ mod tests {
 
     #[test]
     fn lock_candidates_order_and_session() {
-        let c = lock_candidates(Some("3"));
-        assert_eq!(c[0].0, spec(&["loginctl", "lock-session", "3"]));
-        assert!(!c[0].1, "loginctl exits, must be waited on");
-        assert_eq!(c[1].0, spec(&["loginctl", "lock-sessions"]));
-        assert!(c.iter().any(|(cmd, _)| cmd.iter().any(|a| a.contains("org.freedesktop.ScreenSaver"))));
+        // Wayland/labwc: real lockers first (spawn-checked), loginctl
+        // only as a verified fallback, no xdg/X11 screensaver commands
+        // that can exit 0 without locking.
+        let c = lock_candidates(Some("3"), true);
+        assert_eq!(programs(&c.iter().map(|(cmd, _)| cmd.clone()).collect::<Vec<_>>()),
+                   ["swaylock", "gtklock", "waylock", "hyprlock",
+                    "loginctl", "gdbus", "dbus-send"]);
+        assert!(c[..4].iter().all(|(_, k)| *k == LockKind::Locker),
+            "lockers stay running until unlock: spawn-check only");
+        assert_eq!(c[4].0, spec(&["loginctl", "lock-session", "3"]));
+        assert_eq!(c[4].1, LockKind::Loginctl,
+            "loginctl exit 0 alone must never count as locked");
+        assert!(!c.iter().any(|(cmd, _)| cmd[0] == "xdg-screensaver"));
+        // dbus-send must wait for a reply or it false-succeeds too.
+        let ds = c.iter().find(|(cmd, _)| cmd[0] == "dbus-send").unwrap();
+        assert!(ds.0.iter().any(|a| a == "--print-reply"));
+        // X11/Mint: desktop screensaver first, verified loginctl late.
+        let c = lock_candidates(Some("3"), false);
+        assert_eq!(c[0].0, spec(&["cinnamon-screensaver-command", "--lock"]));
+        assert_eq!(c[0].1, LockKind::Command);
         assert!(c.iter().any(|(cmd, _)| cmd == &spec(&["xdg-screensaver", "lock"])));
-        let sway = c.iter().find(|(cmd, _)| cmd[0] == "swaylock").unwrap();
-        assert!(sway.1, "swaylock stays running until unlock: spawn-check only");
+        let li = c.iter().position(|(cmd, _)| cmd[0] == "loginctl").unwrap();
+        assert_eq!(c[li].1, LockKind::Loginctl);
+        assert!(li > 4, "loginctl is not the first resort on X11 either");
+        assert_eq!(c.last().unwrap().0, spec(&["i3lock"]));
+        assert_eq!(c.last().unwrap().1, LockKind::Locker);
         // No session id: plain lock-session, no empty arg.
-        assert_eq!(lock_candidates(None)[0].0, spec(&["loginctl", "lock-session"]));
-        assert_eq!(lock_candidates(Some(""))[0].0, spec(&["loginctl", "lock-session"]));
+        let c = lock_candidates(None, true);
+        assert!(c.iter().any(|(cmd, _)| cmd == &spec(&["loginctl", "lock-session"])));
+        let c = lock_candidates(Some(""), true);
+        assert!(c.iter().any(|(cmd, _)| cmd == &spec(&["loginctl", "lock-session"])));
+        // LockedHint parsing.
+        assert_eq!(parse_locked_hint("LockedHint=yes\n"), Some(true));
+        assert_eq!(parse_locked_hint("LockedHint=no\n"), Some(false));
+        assert_eq!(parse_locked_hint(""), None);
+        assert_eq!(parse_locked_hint("LockedHint=maybe\n"), None);
+    }
+
+    #[test]
+    fn grim_spec_and_ppm_parse() {
+        assert_eq!(grim_spec(), spec(&["grim", "-c", "-t", "ppm", "-"]));
+        // Plain header.
+        let mut data = b"P6\n2 1\n255\n".to_vec();
+        data.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        let (w, h, rgb) = parse_ppm(&data).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, [255, 0, 0, 0, 255, 0]);
+        // Comments / odd whitespace, trailing junk ignored.
+        let mut data = b"P6 # grim\n 1\t1 255 ".to_vec();
+        data.extend_from_slice(&[1, 2, 3, 99]);
+        assert_eq!(parse_ppm(&data).unwrap().2, [1, 2, 3]);
+        // Bad inputs are plain errors, never panics.
+        assert!(parse_ppm(b"P3\n1 1\n255\nabc").is_err());
+        assert!(parse_ppm(b"P6\n2 2\n255\nabc").is_err(), "truncated raster");
+        assert!(parse_ppm(b"P6\n0 1\n255\n").is_err());
+        assert!(parse_ppm(b"P6\n1 1\n65535\nabcdef").is_err());
+        assert!(parse_ppm(b"").is_err());
+        assert!(parse_ppm(b"P6\n99999 1\n255\n").is_err());
+    }
+
+    #[test]
+    fn screen_frame_coalescing_and_fit() {
+        let frame = |peer: &str, seq: u64| {
+            Event::Msg(peer.into(), 1, Message::ScreenFrame {
+                seq, width: 720, height: 1280, jpeg_b64: String::new(),
+            })
+        };
+        let mut q: VecDeque<Event> = VecDeque::new();
+        push_pending_event(&mut q, frame("phone", 1));
+        push_pending_event(&mut q, Event::Log("hi".into()));
+        push_pending_event(&mut q, frame("phone", 2));
+        push_pending_event(&mut q, frame("other", 1));
+        assert_eq!(q.len(), 3, "stale frame for same peer dropped");
+        match &q[1] {
+            Event::Msg(_, _, Message::ScreenFrame { seq, .. }) => assert_eq!(*seq, 2),
+            _ => panic!("expected newest frame"),
+        }
+        // Portrait phone fits height; landscape fits width.
+        let v = fit_screen_size(720.0, 640.0, 720.0, 1560.0);
+        assert!((v.y - 640.0).abs() < 0.1 && v.x < 720.0);
+        let v = fit_screen_size(720.0, 640.0, 1920.0, 1080.0);
+        assert!((v.x - 720.0).abs() < 0.1 && (v.y - 405.0).abs() < 0.1);
+        // Tap coordinate mapping: normalized, pixels, clamping.
+        assert_eq!(screen_input_coord(0.5, 1920), 960.0);
+        assert_eq!(screen_input_coord(0.0, 1920), 0.0);
+        assert_eq!(screen_input_coord(1.0, 1920), 1919.0);
+        assert_eq!(screen_input_coord(500.0, 1920), 500.0);
+        assert_eq!(screen_input_coord(99999.0, 1920), 1919.0);
+        assert_eq!(screen_input_coord(-0.5, 1920), 0.0);
     }
 
     #[test]
@@ -3814,13 +4278,15 @@ mod tests {
     fn missing_tools_first_run_check() {
         // Wayland, nothing installed: every helper reported.
         assert_eq!(missing_linux_tools(true, |_| false),
-                   ["ydotool", "wtype", "wl-copy", "wl-paste", "playerctl", "xdg-open"]);
+                   ["ydotool", "wtype", "wl-copy", "wl-paste", "playerctl", "xdg-open",
+                    "grim", "swaylock"]);
         // X11: Wayland-only tools not required.
         assert_eq!(missing_linux_tools(false, |_| false),
                    ["ydotool", "playerctl", "xdg-open"]);
         // Deb install (all present): no banner.
         assert!(missing_linux_tools(true, |_| true).is_empty());
-        assert!(LINUX_TOOLS_APT_CMD.contains("ydotool wtype wl-clipboard playerctl xdg-utils"));
+        assert!(LINUX_TOOLS_APT_CMD.contains(
+            "ydotool wtype wl-clipboard playerctl xdg-utils grim swaylock"));
     }
 
     #[test]
@@ -3858,6 +4324,10 @@ mod tests {
         assert_eq!(ydotool_click_spec("left"), spec(&["ydotool", "click", "0xC0"]));
         assert_eq!(ydotool_click_spec("right"), spec(&["ydotool", "click", "0xC1"]));
         assert_eq!(ydotool_click_spec("middle"), spec(&["ydotool", "click", "0xC2"]));
+        assert_eq!(ydotool_press_spec("left"), spec(&["ydotool", "click", "0x40"]));
+        assert_eq!(ydotool_release_spec("left"), spec(&["ydotool", "click", "0x80"]));
+        assert_eq!(ydotool_press_spec("right"), spec(&["ydotool", "click", "0x41"]));
+        assert_eq!(ydotool_release_spec("right"), spec(&["ydotool", "click", "0x81"]));
         assert_eq!(ydotool_key_code("enter"), Some(28));
         assert_eq!(ydotool_key_code("Escape"), Some(1));
         assert_eq!(ydotool_key_code("f5"), Some(63));
@@ -3894,6 +4364,33 @@ mod tests {
             true, true, true).is_err());
         assert!(remote_input_attempts("bogus", 0.0, 0.0, 0, 0, "", "", "",
             true, true, true).is_err());
+        // Screen-view tap at (0,0) still moves first; mousepad click
+        // at (0,0) clicks in place.
+        let a = remote_input_attempts("mouse_click_at", 0.0, 0.0, 0, 0, "left", "", "",
+            true, true, true).unwrap();
+        match &a[0] {
+            InputAttempt::Cmds(_, cmds) => assert_eq!(cmds.len(), 2),
+            _ => panic!("expected ydotool first on Wayland"),
+        }
+        let a = remote_input_attempts("mouse_click", 0.0, 0.0, 0, 0, "left", "", "",
+            true, true, true).unwrap();
+        match &a[0] {
+            InputAttempt::Cmds(_, cmds) => assert_eq!(cmds.len(), 1),
+            _ => panic!("expected ydotool first on Wayland"),
+        }
+        // Drag: move, press, move to end (dx/dy = absolute end), release.
+        let a = remote_input_attempts("mouse_drag", 10.0, 20.0, 300, 400, "left", "", "",
+            true, true, true).unwrap();
+        assert_eq!(attempt_methods(&a), ["ydotool drag", "enigo"]);
+        match &a[0] {
+            InputAttempt::Cmds(_, cmds) => assert_eq!(cmds, &vec![
+                ydotool_move_spec(10, 20, true),
+                ydotool_press_spec("left"),
+                ydotool_move_spec(300, 400, true),
+                ydotool_release_spec("left"),
+            ]),
+            _ => panic!("expected ydotool first on Wayland"),
+        }
     }
 
     #[test]

@@ -159,6 +159,17 @@ class NetService : Service() {
     class Outgoing(val peer: String, val uri: Uri, val name: String, val size: Long)
     @Volatile private var screenShare: ScreenShare? = null
     @Volatile private var screenPeer: String? = null
+    /** Peer whose desktop picture we asked for / are receiving. */
+    @Volatile private var viewingPeer: String? = null
+    @Volatile private var viewingSinceMs = 0L
+    @Volatile private var lastDesktopFrameMs = 0L
+    @Volatile private var stallWarned = false
+    /** In-flight frames right after Stop viewing must not resurrect it. */
+    @Volatile private var viewingStoppedMs = 0L
+    /** Bumped to invalidate scheduled watchdog checks. */
+    @Volatile private var screenWatchGen = 0
+    /** Discrete actions (lock, screen_start) awaiting the peer's ack. */
+    private val pendingAcks = PendingAcks()
     @Volatile private var pointerX = 0.5f; @Volatile private var pointerY = 0.5f
     /** Toast/log throttling for acks and send failures (see AckGate). */
     private val ackGate = AckGate()
@@ -182,15 +193,17 @@ class NetService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notif = buildNotification("Listening for your paired devices on Wi-Fi")
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            } else startForeground(1, notif)
-        } catch (e: Exception) {
-            try { startForeground(1, notif) } catch (_: Exception) {}
-            AppState.log("foreground start note: ${e.message}")
+        // connectedDevice ONLY here. Claiming mediaProjection before the
+        // user grants capture consent throws SecurityException on
+        // Android 14+ (project_media is granted by that dialog), which
+        // is why phone-screen sharing never started: the fallback below
+        // it also failed and the service ran without the type capture
+        // requires. startPhoneShare promotes to mediaProjection after
+        // consent, before getMediaProjection; stopPhoneShare demotes.
+        if (!startForegroundWith(connectedDeviceType(),
+                "Listening for your paired devices on Wi-Fi")) {
+            AppState.log("foreground service could not start — " +
+                "GlassConnect may be stopped by Android in the background")
         }
         if (!running) {
             running = true
@@ -209,12 +222,18 @@ class NetService : Service() {
 
     fun stopEverything() {
         running = false
-        screenShare?.stop(); stopRinging()
+        screenWatchGen++
+        pendingAcks.clear()
+        val share = screenShare; screenShare = null; screenPeer = null
+        share?.stop(); stopRinging()
+        viewingPeer = null; viewingSinceMs = 0; lastDesktopFrameMs = 0
         conns.values.forEach { try { it.socket.close() } catch (_: Exception) {} }
         conns.clear()
         try { serverSocket?.close() } catch (_: Exception) {}
         try { multicastLock?.release() } catch (_: Exception) {}
-        AppState.update { it.copy(running = false, viewingDesktop = false, sharingPhone = false) }
+        AppState.update { it.copy(running = false, viewingDesktop = false,
+            sharingPhone = false, pendingScreenPeer = null,
+            screenBitmap = null, screenStatus = "") }
         refreshDevices()
     }
 
@@ -253,6 +272,31 @@ class NetService : Service() {
     private fun updateNotification(text: String) {
         try { getSystemService(NotificationManager::class.java)?.notify(1, buildNotification(text)) }
         catch (_: Exception) {}
+    }
+
+    private fun connectedDeviceType(): Int =
+        if (Build.VERSION.SDK_INT >= 29)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else 0
+
+    private fun mediaProjectionType(): Int =
+        if (Build.VERSION.SDK_INT >= 29)
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+
+    /**
+     * (Re)enter the foreground with exactly [types]. Synchronous: on
+     * return the type bits are committed, which MediaProjection
+     * requires before getMediaProjection() is called. Returns false
+     * (and logs the plain reason) instead of throwing into callers.
+     */
+    private fun startForegroundWith(types: Int, text: String): Boolean = try {
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(1, buildNotification(text), types)
+        else startForeground(1, buildNotification(text))
+        true
+    } catch (e: Exception) {
+        AppState.log("foreground start failed: ${e.message ?: e.javaClass.simpleName}")
+        false
     }
 
     /**
@@ -465,7 +509,13 @@ class NetService : Service() {
             synchronized(it.queue) { it.queue.clear() }
             try { it.socket.close() } catch (_: Exception) {}
         }
-        if (screenPeer == peerId) { screenShare?.stop(); screenPeer = null }
+        if (screenPeer == peerId) stopPhoneShare(notifyPeer = false)
+        if (viewingPeer == peerId) {
+            viewingPeer = null; viewingSinceMs = 0; lastDesktopFrameMs = 0
+            screenWatchGen++
+            AppState.update { it.copy(viewingDesktop = false, screenBitmap = null,
+                screenStatus = "") }
+        }
         AppState.update { if (it.pendingPairId == peerId) it.copy(pendingPairId = null) else it }
         refreshDevices()
     }
@@ -621,7 +671,13 @@ class NetService : Service() {
                 // Only remove if WE are still the registered connection —
                 // a superseded socket must not evict its replacement.
                 if (conns.remove(c.peerId, c)) {
-                    if (screenPeer == c.peerId) { screenShare?.stop(); screenPeer = null }
+                    if (screenPeer == c.peerId) stopPhoneShare(notifyPeer = false)
+                    if (viewingPeer == c.peerId) {
+                        viewingPeer = null; viewingSinceMs = 0; lastDesktopFrameMs = 0
+                        screenWatchGen++
+                        AppState.update { it.copy(viewingDesktop = false,
+                            screenBitmap = null, screenStatus = "") }
+                    }
                     AppState.update {
                         if (it.pendingPairId == c.peerId) it.copy(pendingPairId = null) else it
                     }
@@ -692,8 +748,30 @@ class NetService : Service() {
         if (ok && wasPaired) {
             AppState.log("sent $label to ${conn.name} — waiting for desktop…")
             toast("Sent $label — waiting for desktop…")
+            // Lock / view-screen must not hang on "waiting…" forever if
+            // the desktop never acks (old version, hung job, dead link).
+            val type = json.optString("type")
+            if (type == "lock" || type == "screen_start") {
+                pendingAcks.register(type, label, conn.name,
+                    SystemClock.elapsedRealtime())
+                mainHandler.postDelayed({ reportExpiredAcks() }, 8_500)
+            }
         }
         return ok
+    }
+
+    private fun reportExpiredAcks() {
+        for (p in pendingAcks.expired(SystemClock.elapsedRealtime())) {
+            val reason = "no reply from ${p.peerName} in 8s — it may be on an " +
+                "old GlassConnect version, or the connection dropped"
+            AppState.log("✗ ${p.label}: $reason")
+            toast("✗ ${p.label}: $reason", long = true)
+            if (p.action == "screen_start" && lastDesktopFrameMs == 0L) {
+                viewingPeer = null; viewingSinceMs = 0; screenWatchGen++
+                AppState.update { it.copy(viewingDesktop = false,
+                    screenStatus = "✗ No picture from ${p.peerName}: $reason") }
+            }
+        }
     }
 
     /**
@@ -1146,46 +1224,177 @@ class NetService : Service() {
     }
 
     // ------------------------------------------------------------ screen
+    /**
+     * Consent granted in MainActivity. Order matters on Android 14/15:
+     * promote to a mediaProjection foreground service FIRST (only legal
+     * now that consent exists), then getMediaProjection inside
+     * ScreenShare.start. Every failure demotes, toasts, and acks the
+     * desktop with the plain reason — never a silent dead button.
+     */
     fun startPhoneShare(resultCode: Int, data: Intent) {
         val peer = screenPeer ?: AppState.flow.value.selectedId
         val conn = peer?.let { conns[it] }
         if (conn == null || !conn.paired) {
             AppState.log("pair/connect first, then share screen")
-            toast("✗ screen share: pair/connect first", long = true); return
+            toast("✗ screen share: pair/connect first", long = true)
+            AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+            return
         }
         screenPeer = peer
         val quality = AppState.flow.value.pendingScreenQuality
-        val share = ScreenShare(this) { seq, w, h, jpeg ->
-            sendTo(conn, msg("screen_frame", "seq" to seq, "width" to w, "height" to h,
-                "jpeg_b64" to Crypto.b64(jpeg)))
+        if (!startForegroundWith(mediaProjectionType(),
+                "Sharing this phone's screen to ${conn.name} — open GlassConnect to stop")) {
+            val reason = "Android would not start the screen-sharing " +
+                "foreground service — approve again from the desktop's View button"
+            AppState.log("✗ screen share: $reason")
+            toast("✗ screen share: $reason", long = true)
+            ack(conn, "screen_start", false, reason)
+            AppState.update { it.copy(pendingScreenPeer = null, screenStatus = "") }
+            screenPeer = null
+            return
         }
+        lateinit var share: ScreenShare
+        share = ScreenShare(this,
+            sendFrame = { seq, w, h, jpeg ->
+                sendTo(conn, msg("screen_frame", "seq" to seq, "width" to w, "height" to h,
+                    "jpeg_b64" to Crypto.b64(jpeg)))
+            },
+            onStopped = { reason -> onPhoneShareStopped(share, conn, reason) })
         screenShare = share
-        if (share.start(resultCode, data, 1280, quality)) {
-            updateNotification("Sharing this phone's screen to ${conn.name} — tap to stop")
+        val error = share.start(resultCode, data, 1600, quality)
+        if (error == null) {
             AppState.update { it.copy(pendingScreenPeer = null) }
             toast("✓ screen share: sharing phone screen to ${conn.name}")
+            ack(conn, "screen_start", true,
+                "sharing phone screen ${share.width}x${share.height}")
+            // Capture can "start" yet produce nothing (single-app pick of
+            // a closed app, secure surface). Say so instead of leaving a
+            // frozen/blank picture on the desktop.
+            mainHandler.postDelayed({
+                if (screenShare === share && share.running.get() &&
+                    share.framesSent.get() == 0L) {
+                    val reason = "phone screen capture produced no picture in 6s — " +
+                        "if Android asked, choose Entire screen, then try again"
+                    AppState.log("✗ screen share: $reason")
+                    toast("✗ screen share: $reason", long = true)
+                    ack(conn, "screen_start", false, reason)
+                    stopPhoneShare(notifyPeer = true)
+                }
+            }, 6_000)
         } else {
-            AppState.log("screen sharing did not start (consent declined?)")
-            toast("✗ screen share: did not start (consent declined?)", long = true)
+            AppState.log("✗ screen share: $error")
+            toast("✗ screen share: $error", long = true)
+            ack(conn, "screen_start", false, error)
+            stopPhoneShare(notifyPeer = false)
         }
     }
-    fun stopPhoneShare() {
-        screenShare?.stop(); screenShare = null
-        AppState.update { it.copy(pendingScreenPeer = null) }
-        updateNotification("Listening for your paired devices on Wi-Fi")
+
+    /** Projection stopped under us (system chip, screen lock, dead link). */
+    private fun onPhoneShareStopped(share: ScreenShare, conn: Conn, reason: String) {
+        if (screenShare !== share) return // owner-initiated stop already ran
+        screenShare = null; screenPeer = null
+        startForegroundWith(connectedDeviceType(),
+            "Listening for your paired devices on Wi-Fi")
+        AppState.update { it.copy(pendingScreenPeer = null, sharingPhone = false,
+            screenStatus = if (it.viewingDesktop) it.screenStatus else "") }
+        AppState.log("screen share stopped: $reason")
+        toast("✗ screen share: $reason", long = true)
+        // Tell the desktop to drop the stale picture / viewing state.
+        if (conns[conn.peerId] === conn && conn.paired)
+            sendTo(conn, msg("screen_stop"))
     }
+
+    /** User declined/ignored the request: the desktop must hear about it
+     *  instead of waiting on a picture that will never come. */
+    fun declinePhoneShare(reason: String) {
+        val conn = screenPeer?.let { conns[it] }
+        AppState.log("screen sharing declined: $reason")
+        toast("Screen sharing declined — $reason")
+        if (conn != null && conn.paired)
+            ack(conn, "screen_start", false, "screen sharing declined on phone ($reason)")
+        screenPeer = null
+        AppState.update { it.copy(pendingScreenPeer = null,
+            screenStatus = if (it.viewingDesktop) it.screenStatus else "") }
+    }
+
+    fun stopPhoneShare(notifyPeer: Boolean = true) {
+        val share = screenShare; screenShare = null
+        val peer = screenPeer; screenPeer = null
+        share?.stop()
+        // Drop the mediaProjection type: it is only legal while a
+        // consented capture session is live, and the next session needs
+        // a fresh consent dialog anyway.
+        if (running) startForegroundWith(connectedDeviceType(),
+            "Listening for your paired devices on Wi-Fi")
+        AppState.update { it.copy(pendingScreenPeer = null, sharingPhone = false) }
+        if (notifyPeer && share != null) {
+            peer?.let { conns[it] }?.takeIf { it.paired }
+                ?.let { sendTo(it, msg("screen_stop")) }
+        }
+    }
+
     fun viewDesktop(peerId: String, start: Boolean): Boolean {
         return if (start) {
             val ok = sendWithFeedback(peerId,
                 msg("screen_start", "width" to 1280, "height" to 720, "quality" to 65),
                 "view desktop screen")
-            if (ok) AppState.update { it.copy(viewingDesktop = true,
-                screenStatus = "Waiting for desktop screen frames…") }
+            if (ok) {
+                viewingPeer = peerId
+                viewingSinceMs = SystemClock.elapsedRealtime()
+                lastDesktopFrameMs = 0; stallWarned = false
+                AppState.update { it.copy(viewingDesktop = true,
+                    screenStatus = "Waiting for desktop screen frames…") }
+                scheduleFrameWatchdog()
+            }
             ok
         } else {
             val ok = sendWithFeedback(peerId, msg("screen_stop"), "stop viewing")
-            AppState.update { it.copy(viewingDesktop = false, screenBitmap = null, screenStatus = "") }
+            viewingPeer = null; viewingSinceMs = 0; lastDesktopFrameMs = 0
+            viewingStoppedMs = SystemClock.elapsedRealtime()
+            screenWatchGen++
+            pendingAcks.cancel("screen_start")
+            AppState.update { it.copy(viewingDesktop = false, screenBitmap = null,
+                screenStatus = "") }
             ok
+        }
+    }
+
+    /** No-frames timeout + stall warning while viewing the desktop. */
+    private fun scheduleFrameWatchdog() {
+        val gen = ++screenWatchGen
+        mainHandler.postDelayed({ frameWatchdogTick(gen) }, 2_000)
+    }
+
+    private fun frameWatchdogTick(gen: Int) {
+        if (gen != screenWatchGen || viewingPeer == null) return
+        val peerName = viewingPeer?.let { conns[it]?.name } ?: "desktop"
+        when (frameWatch(SystemClock.elapsedRealtime(),
+                viewingSinceMs, lastDesktopFrameMs)) {
+            FrameWatch.NO_FRAMES -> {
+                val reason = "no picture from $peerName after 8s — check " +
+                    "\"Share this desktop's screen\" is on in its Settings, " +
+                    "then tap View desktop screen again"
+                AppState.log("✗ view desktop screen: $reason")
+                toast("✗ view desktop screen: $reason", long = true)
+                viewingPeer?.let { conns[it] }?.takeIf { it.paired }
+                    ?.let { sendTo(it, msg("screen_stop")) }
+                viewingPeer = null; viewingSinceMs = 0
+                pendingAcks.cancel("screen_start")
+                AppState.update { it.copy(viewingDesktop = false,
+                    screenStatus = "✗ $reason") }
+            }
+            FrameWatch.STALLED -> {
+                if (!stallWarned) {
+                    stallWarned = true
+                    val reason = "desktop picture stalled — no new frame " +
+                        "from $peerName for 10s (last picture kept)"
+                    AppState.log("✗ view desktop screen: $reason")
+                    toast("✗ view desktop screen: $reason", long = true)
+                    AppState.update { it.copy(screenStatus = "✗ $reason") }
+                }
+                mainHandler.postDelayed({ frameWatchdogTick(gen) }, 2_000)
+            }
+            FrameWatch.OK -> mainHandler.postDelayed({ frameWatchdogTick(gen) }, 2_000)
         }
     }
 
@@ -1243,9 +1452,25 @@ class NetService : Service() {
                 // Desktop ack for something we sent: toast + log, throttled
                 // for pointer-stream/repeat results. Never ack an ack.
                 val result = ActionResult.parse(json)
+                pendingAcks.acked(result.action)
                 val decision = ackGate.decide(result, SystemClock.uptimeMillis())
                 if (decision.log) AppState.log(result.format())
                 if (decision.toast) toast(result.format(), long = !result.ok)
+                // A refused view-desktop must clear the waiting state, or
+                // the Screen tab sits on "Waiting for frames…" forever.
+                if (result.action == "screen_start" && viewingPeer == conn.peerId) {
+                    if (!result.ok && lastDesktopFrameMs == 0L) {
+                        viewingPeer = null; viewingSinceMs = 0
+                        lastDesktopFrameMs = 0; screenWatchGen++
+                        AppState.update { it.copy(viewingDesktop = false,
+                            screenBitmap = null,
+                            screenStatus = "✗ ${conn.name} will not share its " +
+                                "screen: ${result.message}") }
+                    } else if (lastDesktopFrameMs == 0L) {
+                        AppState.update { it.copy(screenStatus =
+                            "${conn.name} is sharing — waiting for the first picture…") }
+                    }
+                }
             }
             "ping" -> {
                 AppState.log("ping from ${conn.name}: ${json.optString("msg")}")
@@ -1565,34 +1790,100 @@ class NetService : Service() {
             }
             "screen_start" -> {
                 if (!featureOn(conn, "screen_start", "screen_view")) return
-                screenPeer = conn.peerId
-                AppState.update { it.copy(pendingScreenPeer = conn.peerId,
-                    pendingScreenQuality = json.optInt("quality", 70),
-                    screenStatus = "${conn.name} wants to view this phone's screen — approve in GlassConnect") }
-                alertNotification("Screen view request",
-                    "${conn.name} wants to view/control this phone. Open GlassConnect to approve or ignore.")
-                AppState.log("${conn.name} requested phone screen — waiting for your approval")
-                toast("${conn.name} wants to view this phone's screen — approve in GlassConnect",
-                    long = true)
-                ack(conn, "screen_start", true,
-                    "waiting for approval on phone to share its screen")
+                val share = screenShare
+                when {
+                    share != null && share.running.get() && screenPeer == conn.peerId ->
+                        ack(conn, "screen_start", true,
+                            "already sharing phone screen ${share.width}x${share.height}")
+                    share != null && share.running.get() ->
+                        ack(conn, "screen_start", false,
+                            "phone screen is already being shared to another device")
+                    else -> {
+                        screenPeer = conn.peerId
+                        AppState.update { it.copy(pendingScreenPeer = conn.peerId,
+                            pendingScreenQuality = json.optInt("quality", 70),
+                            screenStatus = "${conn.name} wants to view this phone's screen — approve in GlassConnect") }
+                        alertNotification("Screen view request",
+                            "${conn.name} wants to view/control this phone. Open GlassConnect to approve or ignore.")
+                        AppState.log("${conn.name} requested phone screen — waiting for your approval")
+                        toast("${conn.name} wants to view this phone's screen — approve in GlassConnect",
+                            long = true)
+                        ack(conn, "screen_start", true,
+                            "waiting for approval on phone to share its screen")
+                    }
+                }
             }
             "screen_stop" -> {
-                stopPhoneShare()
-                AppState.update { it.copy(viewingDesktop = false, screenBitmap = null, screenStatus = "") }
+                // Peer stopped viewing us and/or stopped sharing to us.
+                // Never echo screen_stop back (that would ping-pong).
+                val wasSharing = screenShare?.running?.get() == true
+                val wasViewing = viewingPeer == conn.peerId
+                if (screenPeer == conn.peerId) stopPhoneShare(notifyPeer = false)
+                if (wasViewing) {
+                    viewingPeer = null; viewingSinceMs = 0; lastDesktopFrameMs = 0
+                    viewingStoppedMs = SystemClock.elapsedRealtime()
+                    screenWatchGen++
+                }
+                AppState.update { it.copy(
+                    viewingDesktop = if (wasViewing) false else it.viewingDesktop,
+                    screenBitmap = if (wasViewing) null else it.screenBitmap,
+                    screenStatus = "") }
                 AppState.log("screen stopped by ${conn.name}")
                 toast("✓ screen_stop: screen sharing stopped")
-                ack(conn, "screen_stop", true, "screen sharing stopped on phone")
+                ack(conn, "screen_stop", true, when {
+                    wasSharing && wasViewing -> "phone screen sharing and desktop viewing stopped"
+                    wasSharing -> "phone screen sharing stopped"
+                    wasViewing -> "desktop viewing stopped on phone"
+                    else -> "no screen sharing was active on phone"
+                })
             }
             "screen_frame" -> {
-                if (!on("screen_share")) return
+                if (!on("screen_share")) {
+                    // Frames arriving while the toggle is off used to be
+                    // dropped silently — the user just saw no picture.
+                    val label = Store.FEATURES.firstOrNull { it.first == "screen_share" }
+                        ?.second ?: "screen_share"
+                    val reason = "$label is off on this phone — turn it on in Setup"
+                    toastGated(ActionResult("screen_frame", false, reason))
+                    AppState.update { it.copy(screenStatus = "✗ $reason") }
+                    return
+                }
+                // In-flight frames just after Stop viewing must not
+                // resurrect the picture; a desktop pushing its screen
+                // unprompted (Share this desktop) still works after that.
+                if (viewingPeer == null && viewingStoppedMs > 0 &&
+                    SystemClock.elapsedRealtime() - viewingStoppedMs < 2_000) return
                 try {
                     val jpeg = Crypto.unb64(json.optString("jpeg_b64"))
-                    val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                    if (bmp != null) AppState.update { it.copy(screenBitmap = bmp,
-                        screenSeq = json.optLong("seq"), viewingDesktop = true,
-                        screenStatus = "Desktop screen ${json.optInt("width")}x${json.optInt("height")} — tap/drag to control") }
-                } catch (e: Exception) { AppState.log("bad screen frame: ${e.message}") }
+                    val bmp = if (jpeg.isEmpty()) null
+                        else BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                    if (bmp == null) {
+                        val reason = "desktop sent a picture this phone " +
+                            "could not decode (${jpeg.size} bytes)"
+                        AppState.log("bad screen frame: $reason")
+                        toastGated(ActionResult("screen_frame", false, reason))
+                        if (lastDesktopFrameMs == 0L) AppState.update {
+                            it.copy(screenStatus = "✗ $reason") }
+                    } else {
+                        val firstFrame = lastDesktopFrameMs == 0L
+                        lastDesktopFrameMs = SystemClock.elapsedRealtime()
+                        stallWarned = false
+                        if (viewingPeer == null) {
+                            // Desktop pushed its screen unprompted.
+                            viewingPeer = conn.peerId
+                            viewingSinceMs = lastDesktopFrameMs
+                            scheduleFrameWatchdog()
+                        }
+                        if (firstFrame) pendingAcks.acked("screen_start")
+                        AppState.update { it.copy(screenBitmap = bmp,
+                            screenSeq = json.optLong("seq"), viewingDesktop = true,
+                            screenStatus = "Desktop screen ${json.optInt("width")}x${json.optInt("height")} — tap/drag to control") }
+                    }
+                } catch (e: Exception) {
+                    val reason = "bad desktop picture: ${e.message ?: e.javaClass.simpleName}"
+                    AppState.log(reason)
+                    toastGated(ActionResult("screen_frame", false, reason))
+                }
             }
             "screen_input" -> {
                 val kind = json.optString("kind")

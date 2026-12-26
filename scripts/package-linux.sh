@@ -8,7 +8,10 @@
 #     1.x+ydotoold, Ubuntu/Mint noble ship 0.1.8 — the app speaks both
 #     CLI dialects, so no version pin)
 #   wtype (Wayland text typing), wl-clipboard (Wayland clipboard),
-#   playerctl (media control), xdg-utils (xdg-open for shared URLs)
+#   playerctl (media control), xdg-utils (xdg-open for shared URLs),
+#   grim (Wayland screen capture via wlr-screencopy, e.g. Pi OS labwc),
+#   swaylock (actual Wayland locker; loginctl alone locks nothing
+#   when no locker is listening)
 # Recommends cover the X11/volume fallbacks without forcing them.
 set -euo pipefail
 VERSION="${1:?version}"; DEB_ARCH="${2:?deb arch}"; TAR_ARCH="${3:?tar arch}"; BIN="${4:?binary}"
@@ -33,7 +36,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: yoshi507
-Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2t64 | libasound2, libssl3t64 | libssl3, ydotool, wtype, wl-clipboard, playerctl, xdg-utils
+Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2t64 | libasound2, libssl3t64 | libssl3, ydotool, wtype, wl-clipboard, playerctl, xdg-utils, grim, swaylock
 Recommends: xclip, wireplumber | pulseaudio-utils, libglib2.0-bin
 Description: GlassConnect desktop - phone/desktop bridge with screen both ways
  Your own KDE Connect plus screen view/control both ways. LAN only,
@@ -60,7 +63,7 @@ echo "== $DEB metadata =="
 dpkg-deb -f "$DEB" Package Version Architecture Depends Recommends
 # Guard: the advertised helper tools must stay declared dependencies.
 DEPENDS="$(dpkg-deb -f "$DEB" Depends)"
-for tool in ydotool wtype wl-clipboard playerctl xdg-utils; do
+for tool in ydotool wtype wl-clipboard playerctl xdg-utils grim swaylock; do
   case ", $DEPENDS" in
     *", $tool"*) ;;
     *) echo "ERROR: $tool missing from Depends: $DEPENDS" >&2; exit 1 ;;

@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.5 — 2026-12-26
+- Lock desktop on Pi OS (labwc/Wayland) actually locks: a real locker
+  (swaylock/gtklock/waylock) is tried first and `loginctl` success is
+  verified (LockedHint / locker process) instead of believed — no more
+  false "locked" ack when nothing locked. `swaylock` and `grim` are
+  now .deb `Depends`.
+- View desktop screen on phone works on Wayland (Pi OS labwc):
+  capture via grim/wlr-screencopy to JPEG frames; X11 unchanged.
+  Plain error ack if capture is unavailable.
+- View phone screen on desktop: Android MediaProjection foreground
+  service/consent fixes, frame coalescing and portrait-fit rendering
+  on desktop, tap/drag mapping fixes.
+- Android versionCode 7 / 0.2.5, same signing, installs over v0.2.4.
+
 ## v0.2.4 — 2026-12-26
 - Linux .deb is now a one-step public install: `ydotool`,
   `wtype`, `wl-clipboard`, `playerctl` and `xdg-utils` are package

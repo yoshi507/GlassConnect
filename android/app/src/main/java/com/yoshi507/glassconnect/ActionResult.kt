@@ -137,3 +137,46 @@ class DragCoalescer(private val intervalMs: Long = 33) {
         return out
     }
 }
+
+/**
+ * Outstanding discrete actions waiting for the peer's action_result ack
+ * (lock desktop, view desktop screen). Without this, a desktop that
+ * never acks — old version, hung control job, dropped connection —
+ * left the phone on "Sent — waiting for desktop…" forever, which reads
+ * exactly like the button doing nothing. The owner polls [expired]
+ * after [timeoutMs] and toasts a plain "no reply" reason. Pure logic —
+ * clock is passed in for tests.
+ */
+class PendingAcks(private val timeoutMs: Long = 8_000) {
+    data class Pending(val action: String, val label: String,
+                       val peerName: String, val sentMs: Long)
+
+    private val pending = HashMap<String, Pending>()
+
+    /** Register (or replace) the wait for [action]'s ack. */
+    @Synchronized
+    fun register(action: String, label: String, peerName: String, nowMs: Long) {
+        pending[action] = Pending(action, label, peerName, nowMs)
+    }
+
+    /** The ack arrived: stop waiting. Returns what was pending, if any. */
+    @Synchronized
+    fun acked(action: String): Pending? = pending.remove(action)
+
+    @Synchronized
+    fun cancel(action: String) { pending.remove(action) }
+
+    @Synchronized
+    fun clear() { pending.clear() }
+
+    /** Waits older than the timeout, removed so each reports once. */
+    @Synchronized
+    fun expired(nowMs: Long): List<Pending> {
+        val due = pending.values.filter { nowMs - it.sentMs >= timeoutMs }
+        due.forEach { pending.remove(it.action) }
+        return due
+    }
+
+    @Synchronized
+    fun isPending(action: String): Boolean = pending.containsKey(action)
+}

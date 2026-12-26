@@ -1,6 +1,6 @@
 [package]
 name = "glass-protocol"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "GlassConnect protocol v1: framing, X25519/HKDF/ChaCha20-Poly1305 session, messages, pairing, file transfer helpers"
 
