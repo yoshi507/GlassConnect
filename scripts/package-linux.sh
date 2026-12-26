@@ -4,8 +4,9 @@
 # The .deb declares the helper tools GlassConnect shells out to as real
 # dependencies, so `sudo apt install ./glassconnect_*.deb` is the ONLY
 # install step for public users (Pi OS / Debian / Ubuntu / Mint):
-#   ydotool (>= 1.0: mousepad/keyboard injection on Wayland; older
-#     ydotool has no daemon and incompatible CLI syntax)
+#   ydotool (mousepad/keyboard injection on Wayland; Debian/Pi OS ship
+#     1.x+ydotoold, Ubuntu/Mint noble ship 0.1.8 — the app speaks both
+#     CLI dialects, so no version pin)
 #   wtype (Wayland text typing), wl-clipboard (Wayland clipboard),
 #   playerctl (media control), xdg-utils (xdg-open for shared URLs)
 # Recommends cover the X11/volume fallbacks without forcing them.
@@ -32,7 +33,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: yoshi507
-Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2t64 | libasound2, libssl3t64 | libssl3, ydotool (>= 1.0.0), wtype, wl-clipboard, playerctl, xdg-utils
+Depends: libc6, libgl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libasound2t64 | libasound2, libssl3t64 | libssl3, ydotool, wtype, wl-clipboard, playerctl, xdg-utils
 Recommends: xclip, wireplumber | pulseaudio-utils, libglib2.0-bin
 Description: GlassConnect desktop - phone/desktop bridge with screen both ways
  Your own KDE Connect plus screen view/control both ways. LAN only,

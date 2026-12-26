@@ -1,7 +1,7 @@
 # Changelog
 
 ## v0.2.4 — 2026-12-26
-- Linux .deb is now a one-step public install: `ydotool (>= 1.0)`,
+- Linux .deb is now a one-step public install: `ydotool`,
   `wtype`, `wl-clipboard`, `playerctl` and `xdg-utils` are package
   `Depends` (xclip/volume tools are `Recommends`), so
   `sudo apt install ./glassconnect_0.2.4-1_*.deb` pulls everything in —

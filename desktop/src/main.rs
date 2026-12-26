@@ -1040,6 +1040,25 @@ fn ydotool_key_spec(code: u16) -> CmdSpec {
 fn ydotool_type_spec(text: &str) -> CmdSpec {
     vec!["ydotool".into(), "type".into(), "--".into(), text.to_string()]
 }
+/// ydotool 0.1.x (Ubuntu/Mint noble) has no daemon and older CLI syntax:
+/// click by name, mousemove/type without `--`. Tried after the v1 specs;
+/// whichever ydotool is installed, one of them works. (Debian/Pi OS ship
+/// ydotool 1.x with ydotoold; Ubuntu noble ships 0.1.8, so the .deb
+/// cannot pin ydotool >= 1.0 without breaking apt there.)
+fn ydotool_legacy_move_spec(dx: i32, dy: i32, absolute: bool) -> CmdSpec {
+    let mut v = spec(&["ydotool", "mousemove"]);
+    if absolute { v.push("--absolute".into()); }
+    v.push(dx.to_string()); v.push(dy.to_string()); v
+}
+fn ydotool_legacy_click_spec(button: &str) -> CmdSpec {
+    spec(&["ydotool", "click", match button {
+        "right" => "right", "middle" => "middle", _ => "left",
+    }])
+}
+fn ydotool_legacy_type_spec(text: &str) -> CmdSpec {
+    vec!["ydotool".into(), "type".into(), text.to_string()]
+}
+
 fn wtype_text_spec(text: &str) -> CmdSpec {
     vec!["wtype".into(), "--".into(), text.to_string()]
 }
@@ -1092,7 +1111,7 @@ fn remote_input_attempts(
     ydotool: bool,
     wtype: bool,
 ) -> std::result::Result<Vec<InputAttempt>, String> {
-    let mut ydotool_attempt: Option<InputAttempt> = None;
+    let mut ydotool_attempts: Vec<InputAttempt> = Vec::new();
     let mut wtype_attempt: Option<InputAttempt> = None;
     match kind {
         "mouse_move" => {
@@ -1102,7 +1121,13 @@ fn remote_input_attempts(
                 } else {
                     ydotool_move_spec(x.round() as i32, y.round() as i32, true)
                 };
-                ydotool_attempt = Some(InputAttempt::Cmds("ydotool mousemove".into(), vec![cmd]));
+                let legacy = if dx != 0 || dy != 0 {
+                    ydotool_legacy_move_spec(dx, dy, false)
+                } else {
+                    ydotool_legacy_move_spec(x.round() as i32, y.round() as i32, true)
+                };
+                ydotool_attempts.push(InputAttempt::Cmds("ydotool mousemove".into(), vec![cmd]));
+                ydotool_attempts.push(InputAttempt::Cmds("ydotool mousemove (legacy)".into(), vec![legacy]));
             }
         }
         "mouse_click" => {
@@ -1112,12 +1137,18 @@ fn remote_input_attempts(
                     cmds.push(ydotool_move_spec(x.round() as i32, y.round() as i32, true));
                 }
                 cmds.push(ydotool_click_spec(button));
-                ydotool_attempt = Some(InputAttempt::Cmds("ydotool click".into(), cmds));
+                let mut legacy = Vec::new();
+                if x != 0.0 || y != 0.0 {
+                    legacy.push(ydotool_legacy_move_spec(x.round() as i32, y.round() as i32, true));
+                }
+                legacy.push(ydotool_legacy_click_spec(button));
+                ydotool_attempts.push(InputAttempt::Cmds("ydotool click".into(), cmds));
+                ydotool_attempts.push(InputAttempt::Cmds("ydotool click (legacy)".into(), legacy));
             }
         }
         "scroll" => {
             if ydotool {
-                ydotool_attempt = Some(InputAttempt::Cmds(
+                ydotool_attempts.push(InputAttempt::Cmds(
                     "ydotool wheel".into(),
                     vec![ydotool_wheel_spec(dy)],
                 ));
@@ -1126,7 +1157,7 @@ fn remote_input_attempts(
         "key" => {
             if ydotool {
                 if let Some(code) = ydotool_key_code(key) {
-                    ydotool_attempt = Some(InputAttempt::Cmds(
+                    ydotool_attempts.push(InputAttempt::Cmds(
                         "ydotool key".into(),
                         vec![ydotool_key_spec(code)],
                     ));
@@ -1137,7 +1168,7 @@ fn remote_input_attempts(
                     wtype_attempt = Some(InputAttempt::Cmds("wtype key".into(), vec![cmd]));
                 }
             }
-            if ydotool_attempt.is_none() && wtype_attempt.is_none() && enigo_key(key).is_none() {
+            if ydotool_attempts.is_empty() && wtype_attempt.is_none() && enigo_key(key).is_none() {
                 return Err(format!("unknown key {key}"));
             }
         }
@@ -1149,9 +1180,13 @@ fn remote_input_attempts(
                 ));
             }
             if ydotool {
-                ydotool_attempt = Some(InputAttempt::Cmds(
+                ydotool_attempts.push(InputAttempt::Cmds(
                     "ydotool type".into(),
                     vec![ydotool_type_spec(text)],
+                ));
+                ydotool_attempts.push(InputAttempt::Cmds(
+                    "ydotool type (legacy)".into(),
+                    vec![ydotool_legacy_type_spec(text)],
                 ));
             }
         }
@@ -1161,9 +1196,9 @@ fn remote_input_attempts(
     let mut cmds: Vec<InputAttempt> = Vec::new();
     if kind == "text" {
         if let Some(a) = wtype_attempt { cmds.push(a); }
-        if let Some(a) = ydotool_attempt { cmds.push(a); }
+        cmds.extend(ydotool_attempts);
     } else {
-        if let Some(a) = ydotool_attempt { cmds.push(a); }
+        cmds.extend(ydotool_attempts);
         if let Some(a) = wtype_attempt { cmds.push(a); }
     }
     if wayland {
@@ -2923,7 +2958,7 @@ impl eframe::App for App {
         #[cfg(target_os = "linux")]
         if !self.cfg.setup_dismissed {
             let missing = missing_linux_tools(is_wayland(), which);
-            let daemon_down = which("ydotool") && !ydotool_socket_present();
+            let daemon_down = which("ydotoold") && !ydotool_socket_present();
             if !missing.is_empty() || daemon_down {
                 egui::TopBottomPanel::top("setup").show(ctx, |ui| {
                     ui.add_space(4.0);
@@ -3766,6 +3801,16 @@ mod tests {
     }
 
     #[test]
+    fn ydotool_legacy_specs() {
+        assert_eq!(ydotool_legacy_move_spec(-5, 7, false),
+                   spec(&["ydotool", "mousemove", "-5", "7"]));
+        assert_eq!(ydotool_legacy_click_spec("right"),
+                   spec(&["ydotool", "click", "right"]));
+        assert_eq!(ydotool_legacy_type_spec("hi"),
+                   spec(&["ydotool", "type", "hi"]));
+    }
+
+    #[test]
     fn missing_tools_first_run_check() {
         // Wayland, nothing installed: every helper reported.
         assert_eq!(missing_linux_tools(true, |_| false),
@@ -3832,11 +3877,11 @@ mod tests {
         // Wayland mousepad: ydotool first, enigo last.
         let a = remote_input_attempts("mouse_move", 0.0, 0.0, 5, -3, "", "", "",
             true, true, true).unwrap();
-        assert_eq!(attempt_methods(&a), ["ydotool mousemove", "enigo"]);
+        assert_eq!(attempt_methods(&a), ["ydotool mousemove", "ydotool mousemove (legacy)", "enigo"]);
         // Wayland text: wtype before ydotool type.
         let a = remote_input_attempts("text", 0.0, 0.0, 0, 0, "", "", "hi",
             true, true, true).unwrap();
-        assert_eq!(attempt_methods(&a), ["wtype", "ydotool type", "enigo"]);
+        assert_eq!(attempt_methods(&a), ["wtype", "ydotool type", "ydotool type (legacy)", "enigo"]);
         // X11: enigo first.
         let a = remote_input_attempts("key", 0.0, 0.0, 0, 0, "", "enter", "",
             false, true, false).unwrap();
